@@ -10,7 +10,7 @@ one WARNING at startup, and every ``send`` is a no-op.
 Contract: ``send`` never raises. A notification failure is logged and the
 daemon carries on — the push is a courtesy on top of the halt, never a reason
 to fail it. Message bodies are composed here from the function name, the
-provider tier and model, the HTTP status, the matched balance signature (the
+provider host, tier and model, the HTTP status, the matched balance signature (the
 short recognised phrase, e.g. ``NOT_ENOUGH_BALANCE``) and times. The daemon
 adds no email content and no credentials; the provider's response body is not
 forwarded (it stays in the daemon log), since a 400 can echo the request it
@@ -23,7 +23,7 @@ from datetime import datetime
 
 import httpx
 
-from llm_client import LLMBalanceError
+from llm_client import LLMAccountError, LLMAuthError
 
 log = logging.getLogger("email-labeler")
 
@@ -49,27 +49,42 @@ def format_downtime(seconds: float) -> str:
 
 def halt_message(
     function: str,
-    fault: LLMBalanceError | None,
+    fault: LLMAccountError | None,
     *,
     tripped_wall: float | None,
     probe_interval: int,
 ) -> tuple[str, str]:
     """(title, body) for the halt push: what stopped, which provider, which
-    status and matched balance phrase, when. ``fault.detail`` (the response
-    body) is deliberately not used — see the module docstring."""
+    status and matched balance phrase, when, and what to do about it.
+    ``fault.detail`` (the response body) is deliberately not used — see the
+    module docstring."""
     title = f"email-labeler halted: {function}"
-    lines = [f"{function} stopped after repeated out-of-funds responses from its LLM provider."]
+    key_refused = isinstance(fault, LLMAuthError)
+    if key_refused:
+        lines = [f"{function} stopped: its LLM provider refused the API key repeatedly."]
+    else:
+        lines = [
+            f"{function} stopped after repeated out-of-funds responses from its LLM provider."
+        ]
     if fault is not None:
-        provider = f"tier={fault.tier or '-'} model={fault.model or '-'}"
+        provider = f"{fault.host or '-'} tier={fault.tier or '-'} model={fault.model or '-'}"
         status = f"HTTP {fault.status_code}" if fault.status_code is not None else "no HTTP status"
         lines.append(f"Provider: {provider} ({status}).")
         if fault.signature:
             lines.append(f"Matched balance signature: {fault.signature}")
     lines.append(f"Halted at: {_format_wall(tripped_wall)}.")
-    lines.append(
-        f"The daemon re-probes the provider every {probe_interval}s and resumes on its "
-        f"own once it answers; if the account really is empty, add funds."
-    )
+    if key_refused:
+        lines.append(
+            "Replace the key in the container's environment, then recreate the "
+            "email-labeler container so that it reads the new key. Mail waits in the "
+            f"inbox until then. The daemon also re-probes every {probe_interval}s, in case "
+            "the provider accepts the present key again."
+        )
+    else:
+        lines.append(
+            f"The daemon re-probes the provider every {probe_interval}s and resumes on its "
+            f"own once it answers; if the account really is empty, add funds."
+        )
     return title, "\n".join(lines)
 
 

@@ -24,7 +24,13 @@ from classifier import EmailClassifier, EmailLabel, SenderType, ThreadMetadata
 from config_utils import substitute_env_vars
 from gmail_utils import decode_body, get_header
 from labeler import LabelManager, _get_priority
-from llm_client import HALT_REPROBE_TIMEOUT, LLMBalanceError, LLMClient, LLMUnavailableError
+from llm_client import (
+    HALT_REPROBE_TIMEOUT,
+    LLMAccountError,
+    LLMAuthError,
+    LLMClient,
+    LLMUnavailableError,
+)
 from newsletter import (
     AssessmentSinkError,
     NewsletterClassifier,
@@ -402,9 +408,10 @@ DEFAULT_BALANCE_HALT_STRIKES = 3
 
 
 class DaemonHalt:
-    """Halt state for ONE function's account-level faults (provider out of funds).
+    """Halt state for ONE function's account-level faults: a provider out of funds, or
+    one that refuses the API key (D24).
 
-    Unlike a poison thread (FailureTracker's territory), an out-of-funds provider
+    Unlike a poison thread (FailureTracker's territory), such a provider
     fails EVERY request it serves: retrying per-thread just re-fails that
     function's whole backlog every cycle, against a provider that cannot answer
     any of it. Tripping this stops the function. The slot self-heals (decision
@@ -413,8 +420,8 @@ class DaemonHalt:
     clears it too, since the state is in-memory. First tripper wins: threads in
     one asyncio.gather cycle may race to trip, and the reason must stay stable.
 
-    Tripping takes ``strikes_to_trip`` consecutive balance faults (config.toml
-    ``[daemon] balance_halt_strikes``), counted by ``record_balance_error``;
+    Tripping takes ``strikes_to_trip`` consecutive account faults (config.toml
+    ``[daemon] balance_halt_strikes``), counted by ``record_account_error``;
     ``record_success`` resets the count (D22) but does not clear a tripped
     slot — only the probe does that.
 
@@ -426,7 +433,7 @@ class DaemonHalt:
         self.strikes_to_trip = strikes_to_trip
         self.consecutive_faults = 0
         # The exception that tripped the slot — provenance for the notification.
-        self.fault: LLMBalanceError | None = None
+        self.fault: LLMAccountError | None = None
         # The LLMClient whose provider reported the fault; re-probed while tripped.
         self.probe_client: LLMClient | None = None
         # The cloud-tier client seen in the CURRENT streak, if any: preferred over
@@ -448,7 +455,7 @@ class DaemonHalt:
         self,
         reason: str,
         *,
-        fault: LLMBalanceError | None = None,
+        fault: LLMAccountError | None = None,
         probe_client: LLMClient | None = None,
         now: float | None = None,
     ) -> None:
@@ -466,14 +473,14 @@ class DaemonHalt:
             self.tripped_wall = time.time()
             self.last_probe_at = self.tripped_at
 
-    def record_balance_error(
+    def record_account_error(
         self,
-        exc: LLMBalanceError,
+        exc: LLMAccountError,
         *,
         probe_client: LLMClient | None = None,
         now: float | None = None,
     ) -> bool:
-        """Count one balance fault; trip at ``strikes_to_trip`` consecutive.
+        """Count one account fault (no funds, refused key); trip at ``strikes_to_trip`` consecutive.
 
         Returns True only on the call that trips the slot. A fault on an
         already-tripped slot changes nothing (first tripper wins). The client
@@ -516,6 +523,13 @@ class DaemonHalt:
     def tripped(self) -> bool:
         return self.reason is not None
 
+    @property
+    def remedy(self) -> str:
+        """What the operator has to do, for the repeated halt line."""
+        if isinstance(self.fault, LLMAuthError):
+            return "replace the API key in the environment and recreate the container"
+        return "add funds if the provider account is out of them"
+
     def probe_due(self, now: float, interval: float) -> bool:
         """True when this tripped slot's next re-probe is due: ``interval``
         seconds since the trip, then since the last probe (D22)."""
@@ -527,8 +541,8 @@ class DaemonHalt:
 class FunctionHalts:
     """Per-function halt state (decision D5's scope rule; D19).
 
-    The two functions fail independently, so an out-of-funds provider stops only
-    the function whose requests it was serving: a newsletter-tier balance fault
+    The two functions fail independently, so a provider that refuses the account stops only
+    the function whose requests it was serving: a newsletter-tier account fault
     halts newsletter grading while email triage keeps classifying, and vice
     versa. Each function owns a DaemonHalt slot (first-tripper-wins, cleared by
     a successful re-probe of its own provider — D22); the poll loop stands down
@@ -596,6 +610,11 @@ class FunctionHalts:
         return "; ".join(
             f"{name}: {h.reason}" for name, h in self.enabled_slots() if h.tripped
         )
+
+    def halted_remedy(self) -> str:
+        """The distinct remedies for the halted enabled functions, as one clause."""
+        remedies = [h.remedy for _name, h in self.enabled_slots() if h.tripped]
+        return "; ".join(dict.fromkeys(remedies))
 
 
 async def reprobe_halts(
@@ -962,7 +981,7 @@ async def process_single_thread(
     counted in ``local_deferrals`` for the per-cycle summary instead (issue
     #24).
 
-    Halts are per-function (decision D5's scope rule, D19): a balance fault
+    Halts are per-function (decision D5's scope rule, D19): an account fault
     trips only the halted function's slot in ``halts``, and a thread whose own
     function is halted defers (returns False) without a CycleFailure — a halt
     is a deferral, not a failure to attribute.
@@ -989,7 +1008,7 @@ async def process_single_thread(
     ids_to_mark = msg_ids
     try:
         # Nothing this daemon still does can succeed: every enabled function is
-        # halted (each one's provider is out of funds account-wide), so don't
+        # halted (each one's provider refuses the whole account), so don't
         # even fetch. A PARTIAL halt keeps going — this thread's function isn't
         # known until it is routed, so the function-aware checks sit below
         # newsletter detection instead (decision D5's scope rule).
@@ -1026,7 +1045,7 @@ async def process_single_thread(
         if newsletter_classifier and newsletter_recipient:
             if is_newsletter(messages, newsletter_recipient):
                 # This thread belongs to the newsletter function, and that
-                # function is halted (its provider is out of funds): defer —
+                # function is halted (its provider refuses the account): defer —
                 # no strike, no marker, nothing committed — and let email
                 # triage carry on. Also catches the sibling that tripped the
                 # halt while this thread was fetching, before any LLM request.
@@ -1068,10 +1087,11 @@ async def process_single_thread(
                                     halts.newsletter.record_success if halts is not None else None
                                 ),
                             )
-                    except LLMBalanceError as exc:
-                        # The NEWSLETTER function's provider is out of funds. Its
+                    except LLMAccountError as exc:
+                        # The NEWSLETTER function's provider is out of funds or
+                        # refuses the key (D24). Its
                         # [newsletter.llm] endpoint is configured independently of
-                        # the email tiers (and LLMBalanceError carries no function
+                        # the email tiers (and LLMAccountError carries no function
                         # provenance), so the call site is what tells the two
                         # functions apart: halt newsletter grading only — email
                         # triage keeps running (decision D5's scope rule, D19).
@@ -1081,7 +1101,7 @@ async def process_single_thread(
                         # re-probe of the newsletter client clears it).
                         log.error("Newsletter thread %s deferred — %s", thread_id, exc)
                         if halts is not None:
-                            halts.newsletter.record_balance_error(
+                            halts.newsletter.record_account_error(
                                 exc, probe_client=newsletter_classifier.cloud_llm
                             )
                         return False
@@ -1187,7 +1207,7 @@ async def process_single_thread(
             return False
 
         # This thread belongs to the email function, and that function is halted
-        # (its provider is out of funds): defer — no strike, no marker — while
+        # (its provider refuses the account): defer — no strike, no marker — while
         # newsletter grading carries on. Deliberately ABOVE the max-priority
         # branch below, so a halted email function commits nothing at all, not
         # even a mark_processed write. Also catches the sibling that tripped the
@@ -1261,8 +1281,8 @@ async def process_single_thread(
                 sender_type, sender_raw, sender_cot = await classifier.classify_sender(metadata)
             if halts is not None and sender_raw != "VIP":
                 # The cloud provider answered Stage 1: whatever Stage 2 does (the
-                # local tier may be offline), the email function's provider is not
-                # out of funds, so its consecutive-fault count restarts here (D22
+                # local tier may be offline), the email function's provider serves
+                # this account, so its consecutive-fault count restarts here (D22
                 # item 2). The VIP short-circuit makes no LLM call and so says
                 # nothing about the provider.
                 halts.email.record_success()
@@ -1413,27 +1433,28 @@ async def process_single_thread(
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(thread_id, ids_to_mark, type(exc).__qualname__))
         return False
-    except LLMBalanceError as exc:
-        # Account-wide, not a thread fault (and must precede the RuntimeError arm,
-        # which it subclasses): don't count toward give-up, don't mark anything —
+    except LLMAccountError as exc:
+        # No funds or a refused key (D24): account-wide, not a thread fault (and
+        # must precede the RuntimeError arm, which it subclasses): don't count
+        # toward give-up, don't mark anything —
         # the thread is re-processed once the function resumes. Reaching this
         # arm means the fault came from the EMAIL pipeline's tiers (the
-        # newsletter branch traps its own balance faults at the call site), so
+        # newsletter branch traps its own account faults at the call site), so
         # it halts email triage only — newsletter grading keeps running
         # (decision D5's scope rule, D19). The balance_halt_strikes-th
         # consecutive fault trips the slot (D22); the client to re-probe is the
         # tier that raised — normally cloud; local only with a public stand-in
         # on that slot (D4), and even then a cloud client seen earlier in the
-        # streak is preferred (DaemonHalt.record_balance_error).
+        # streak is preferred (DaemonHalt.record_account_error).
         log.error("Thread %s deferred — %s", thread_id, exc)
         if halts is not None:
             probe_client = (
                 classifier.local_llm if exc.tier == "local" else classifier.cloud_llm
             )
-            halts.email.record_balance_error(exc, probe_client=probe_client)
+            halts.email.record_account_error(exc, probe_client=probe_client)
         return False
     except RuntimeError as exc:
-        # Request-specific LLM failure — a non-balance 4xx-shaped response, or an
+        # Request-specific LLM failure — a 4xx that is neither about funds nor about the key, or an
         # unusable reply (LLMContentError): a strike candidate under the cycle
         # attribution (D5).
         log.error("Thread %s: %s", thread_id, exc)
@@ -1747,7 +1768,7 @@ async def run_daemon() -> None:
     # LLM re-run. Session-scoped, like the tracker.
     result_cache = ResultCache()
 
-    # Account-level fault switches (provider out of funds), one per function
+    # Account-level fault switches (provider out of funds or refusing the key), one per function
     # (decision D5's scope rule, D19): a tripped slot stops that function until
     # its re-probe gets an answer (D22); the poll loop stands down only once
     # every enabled function is halted. Session-scoped. Both knobs are homed in
@@ -1816,7 +1837,7 @@ async def run_daemon() -> None:
             narrowed_by_halt = False
             log.info("Email triage resumed — Gmail query restored: %s", gmail_query)
         if halts.all_halted:
-            # Every enabled function's provider is out of funds, and such a fault
+            # Every enabled function's provider refuses the account, and such a fault
             # fails EVERY request — polling on would only burn the backlog into
             # agent/attempted. Stand down but stay alive: the heartbeat stays
             # fresh (deliberately halted, not hung), and the instruction repeats
@@ -1824,10 +1845,10 @@ async def run_daemon() -> None:
             # re-probe above is the reset (a restart also clears the in-memory
             # state, but is no longer required — D22).
             log.error(
-                "Daemon halted — every enabled function stopped (%s). Add funds if "
-                "the provider account is out of them; the daemon re-probes the "
+                "Daemon halted — every enabled function stopped (%s). To fix: "
+                "%s; the daemon re-probes the "
                 "provider every %ds and resumes on its own once it answers.",
-                halts.halted_summary(), halt_probe_interval,
+                halts.halted_summary(), halts.halted_remedy(), halt_probe_interval,
             )
             try:
                 healthcheck_file.write_text(str(asyncio.get_event_loop().time()))
@@ -1842,12 +1863,12 @@ async def run_daemon() -> None:
             # A PARTIAL halt: one function is stopped, the other still has work
             # to do, so the loop keeps polling. The halted function must not go
             # quiet about it — same repeated-ERROR discipline as the full
-            # stand-down, naming which function needs the funds.
+            # stand-down, naming which function needs what.
             log.error(
-                "Function halted — %s. Add funds if the provider account is out of "
-                "them; the daemon re-probes the provider every %ds and resumes on its "
-                "own once it answers; the other function keeps running.",
-                halts.halted_summary(), halt_probe_interval,
+                "Function halted — %s. To fix: %s; the daemon re-probes the "
+                "provider every %ds and resumes on its own once it answers; "
+                "the other function keeps running.",
+                halts.halted_summary(), halts.halted_remedy(), halt_probe_interval,
             )
             if halts.email_only_halted and not narrowed_by_halt:
                 # Email triage is stopped but newsletter grading is not: narrow
