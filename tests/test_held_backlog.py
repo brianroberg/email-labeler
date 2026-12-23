@@ -473,6 +473,17 @@ class TestRestarts:
             await world.run(4 * LONG_STEP)
         assert sorted(world.titles) == ["email-labeler halted: newsletter grading", HELD]
 
+    async def test_vip_mail_answered_after_a_restart_does_not_repeat_the_halt_push(self, world):
+        """The local model answering says nothing about the cloud key."""
+        world.add("service")
+        world.cloud = lambda t, prompt: _status(401, AUTH_BODY)
+        await world.run(HOUR)
+        for _restart in range(5):
+            world.add("vip")
+            await world.run(HOUR)
+        assert world.titles == ["email-labeler halted: email triage"]
+        assert world.labeled == ["vip"] * 5
+
     async def test_the_clock_goes_on_across_a_restart(self, world):
         world.add("service")
         world.add("service")

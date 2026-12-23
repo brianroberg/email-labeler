@@ -419,6 +419,11 @@ class ResultCache:
 DEFAULT_BALANCE_HALT_STRIKES = 3
 
 
+def _fault_kind(fault: LLMAccountError) -> str:
+    """What was refused and by which tier, as kept in the notify state."""
+    return f"{type(fault).__name__}/{fault.tier}"
+
+
 class DaemonHalt:
     """Halt state for ONE function's account-level faults: a provider out of funds, or
     one that refuses the API key (D24).
@@ -462,7 +467,7 @@ class DaemonHalt:
         # been made — last_notify_attempt_at records that first attempt.
         self.notified = False
         self.last_notify_attempt_at: float | None = None
-        # The kind of fault (type name) a previous process of this container
+        # The fault (``_fault_kind``) a previous process of this container
         # announced and that no answer has ended since (D24): the same halt found
         # again after a restart is not announced again.
         self.announced_before: str | None = None
@@ -484,9 +489,7 @@ class DaemonHalt:
                 # (hours to days). Same object, so `halt.fault is exc` still holds.
                 fault.__traceback__ = None
             self.fault = fault
-            self.notified = self.announced_before is not None and (
-                self.announced_before == type(fault).__name__
-            )
+            self.notified = fault is not None and self.announced_before == _fault_kind(fault)
             self.probe_client = probe_client
             self.tripped_at = time.monotonic() if now is None else now
             self.tripped_wall = time.time()
@@ -518,19 +521,27 @@ class DaemonHalt:
         )
         return True
 
-    def record_success(self) -> None:
+    def record_success(self, tier: str | None = None) -> None:
         """A request this function's provider answered: the faults were not
         consecutive after all. Does not clear a tripped slot (D22: only the
-        probe resumes a halted function)."""
+        probe resumes a halted function).
+
+        ``tier`` is the client that answered (None: the function has only one).
+        Any answer restarts the count (D22), but a halt announced before a
+        restart is over only when the tier that caused it answers: VIP mail
+        goes to the local model alone and says nothing about the cloud key."""
         self.consecutive_faults = 0
         self._streak_cloud_client = None
-        self.announced_before = None
+        if self.announced_before and (
+            tier is None or self.announced_before.endswith(f"/{tier}")
+        ):
+            self.announced_before = None
 
     @property
     def announced_kind(self) -> str | None:
         """What a restarted daemon has to know was announced (None: nothing)."""
-        if self.notified:
-            return type(self.fault).__name__
+        if self.notified and self.fault is not None:
+            return _fault_kind(self.fault)
         return self.announced_before
 
     def clear(self) -> None:
@@ -1427,7 +1438,7 @@ async def process_single_thread(
                 # this account, so its consecutive-fault count restarts here (D22
                 # item 2). The VIP short-circuit makes no LLM call and so says
                 # nothing about the provider.
-                halts.email.record_success()
+                halts.email.record_success("cloud")
 
             # Stage 2: classify email (routed by sender type)
             if sender_type == SenderType.PERSON:
@@ -1443,7 +1454,9 @@ async def process_single_thread(
             if halts is not None:
                 # Stage 2 answered too. Stage 1 already recorded its answer above;
                 # this covers the VIP path, whose only LLM call is Stage 2 (D22).
-                halts.email.record_success()
+                halts.email.record_success(
+                    "local" if sender_type == SenderType.PERSON else "cloud"
+                )
 
             label = result.label
             applied_sender_type = result.sender_type
