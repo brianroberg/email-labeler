@@ -446,6 +446,17 @@ class TestWhatCountsAsEvidence:
         await world.run(2 * DAY)
         assert world.titles == [HELD]
 
+    async def test_labeling_alone_failing_is_announced(self, world):
+        """The sender check going through is not service mail going through."""
+        world.add("service")
+        world.add("service")
+        world.cloud = lambda t, prompt: (
+            _healthy_cloud(t, prompt) if "Classify the sender" in prompt
+            else _status(503, {"error": "x"})
+        )
+        await world.run(5 * HOUR)
+        assert world.titles == [HELD]
+
     async def test_a_fault_that_moves_from_the_sender_check_to_labeling_is_one_fault(self, world):
         """Same provider, no mail labeled in between: nothing has cleared."""
         world.arrivals = lambda t: ["service"] if t % HOUR == 0 else []
@@ -632,6 +643,19 @@ class TestRestarts:
             await world.run(HOUR)
         assert world.titles == ["email-labeler halted: email triage"]
         assert world.labeled == ["vip"] * 5
+
+    async def test_a_newsletter_key_refused_again_after_an_answer_is_announced_again(self, world):
+        """Announced before the restart, answered since: the next refusal is news."""
+        refused = lambda t, prompt: _status(401, AUTH_BODY)  # noqa: E731
+        world.add("newsletter")
+        world.grader = refused
+        await world.run(HOUR)
+        world.grader = lambda t, prompt: _answer("NO_STORIES")
+        await world.run(HOUR)
+        world.add("newsletter")
+        world.grader = refused
+        await world.run(HOUR)
+        assert world.titles == ["email-labeler halted: newsletter grading"] * 2
 
     async def test_the_clock_goes_on_across_a_restart(self, world):
         world.add("service")
