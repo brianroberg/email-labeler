@@ -5,6 +5,7 @@ itself (not a stub) runs on it, and a thread leaves the inbox only when the
 daemon labels it. Everything here is synthetic.
 """
 
+import base64
 import copy
 import itertools
 import json
@@ -95,7 +96,7 @@ class World:
         self._n += 1
         tid = f"thread-{900000 + self._n}"
         sender = {"vip": VIP, "person": "person@example.com"}.get(kind, "service@example.com")
-        to = RECIPIENT if kind == "newsletter" else "me@example.com"
+        to = RECIPIENT if kind.startswith("newsletter") else "me@example.com"
         self.inbox[tid] = {"id": tid, "messages": [{
             "id": f"m-{tid}", "threadId": tid, "internalDate": str(self._n), "snippet": kind,
             "labelIds": ["INBOX"],
@@ -103,7 +104,7 @@ class World:
                 {"name": "From", "value": sender}, {"name": "To", "value": to},
                 {"name": "Subject", "value": f"SECRET-SUBJECT {kind}"},
                 {"name": "Date", "value": "Mon, 1 Jan 2024 12:00:00 +0000"},
-            ], "body": {"data": ""}},
+            ], "body": {"data": base64.urlsafe_b64encode(kind.encode()).decode()}},
         }]}
         return tid
 
@@ -149,7 +150,8 @@ class World:
             only_newsletters = f"to:{RECIPIENT}" in q
             newest = [
                 t for t in reversed(self.inbox)
-                if not only_newsletters or self.inbox[t]["messages"][0]["snippet"] == "newsletter"
+                if not only_newsletters
+                or self.inbox[t]["messages"][0]["snippet"].startswith("newsletter")
             ][:self.page]
             return {"messages": [{"id": f"m-{t}", "threadId": t} for t in newest]}
 
@@ -341,6 +343,19 @@ class TestWhatCountsAsEvidence:
         await world.run(DAY)
         assert len(world.inbox) > 100
         assert world.titles == [HELD]
+
+    async def test_one_stuck_newsletter_beside_graded_ones_is_announced_once(self, world):
+        """A 503 for this one only: never struck (D5), and it never moves."""
+        world.add("newsletter")
+        world.step = LONG_STEP
+        world.arrivals = lambda t: ["newsletter-ok"] if t and t % (6 * HOUR) == 0 else []
+        world.grader = lambda t, prompt: (
+            _answer("NO_STORIES") if "newsletter-ok" in prompt else _status(503, {"error": "x"})
+        )
+        await world.run(3 * DAY)
+        assert world.titles == [HELD]
+        assert world.waiting == {"newsletter"}
+        assert len(world.labeled) >= 10
 
     async def test_requests_that_wait_for_hours_are_announced(self, world):
         """A 429 with a long Retry-After makes one poll cycle last over an hour."""

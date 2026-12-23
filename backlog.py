@@ -124,9 +124,14 @@ class BacklogHolds:
         for route in ROUTES:
             failing = evidence.failing.get(route, {})
             passed = evidence.passing.get(route, set())
-            if passed and len(failing) == 1:
-                failing = {}
             clock = self._clocks.get(route)
+            if passed and len(failing) == 1:
+                # On a one-thread route this thread may be what was announced; it
+                # is still stuck, so that hold is neither over nor a new one.
+                announced = clock is not None and clock.announced_from is not None
+                if not (announced and ROUTES[route].min_threads == 1
+                        and failing.keys() <= clock.threads.keys()):
+                    failing = {}
             if clock is None:
                 if not failing:
                     continue
