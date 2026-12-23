@@ -764,9 +764,11 @@ def load_notify_state(path: Path | None, halts: FunctionHalts) -> backlog.Backlo
         state = json.loads(path.read_text())
         holds = backlog.BacklogHolds.from_state(state["holds"])
         announced = {name: state["halts"].get(name) for name, _slot in halts.enabled_slots()}
+        if any(not isinstance(kind, str | None) for kind in announced.values()):
+            raise ValueError("halts: not a kind of fault")
     except FileNotFoundError:
         return backlog.BacklogHolds()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except Exception as exc:  # noqa: BLE001 — a bad file must not stop the daemon at startup
         log.warning("Ignoring unusable notify state in %s (%s)", path, type(exc).__name__)
         return backlog.BacklogHolds()
     for name, slot in halts.enabled_slots():

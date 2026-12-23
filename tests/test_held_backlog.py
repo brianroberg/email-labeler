@@ -501,7 +501,12 @@ class TestRestarts:
         await world.run(HOUR)
         assert world.titles == ["email-labeler halted: email triage"] * 2
 
-    @pytest.mark.parametrize("content", ["", "{", "[]", '{"version": 1}', '{"holds": 3}'])
+    @pytest.mark.parametrize("content", [
+        "", "{", "[]", '{"version": 1}', '{"holds": 3}', '{"halts": {"email triage": 3}, "holds": {}}',
+        "[" * 100_000,
+        '{"halts": {}, "holds": {"poll": {"threads": {"poll": 0}, "last_held_at": null, '
+        '"announced_from": null, "accrued": 1' + "0" * 400 + "}}}",
+    ], ids=range(8))
     async def test_an_unreadable_state_file_is_ignored_with_a_warning(self, world, caplog, content):
         (world.tmp_path / "notify-state.json").write_text(content)
         world.add("service")
