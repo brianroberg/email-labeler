@@ -14,9 +14,11 @@ has its own clock:
 * When nothing passed the route, everything held so far stays held, including
   threads no longer on the page: a newer page or Brian's own filing is no sign
   that the cause has gone.
-* When something did pass, only the threads that failed in that same cycle stay
-  held, each from the time it was first held. One thread failing alone beside
-  an answered one is that thread's problem (D5's masquerade), not a shared cause.
+* When something did pass and nothing failed, the hold is over. When some passed
+  and others failed, those that passed leave and the rest stay held, each from
+  the time it was first held: a provider that answers one request in a hundred
+  still holds the inbox. One thread failing alone beside an answered one is that
+  thread's problem (D5's masquerade), not a shared cause, and counts as nothing.
 * A cycle in which the route was not tried says nothing, and does not count as
   held time.
 """
@@ -64,14 +66,17 @@ ROUTES: dict[str, Route] = {
 
 @dataclass
 class CycleEvidence:
-    """What one poll cycle showed: the routes something got through, and per route
+    """What one poll cycle showed: per route the threads that got through it, and
     the threads a non-thread-specific failure stopped there, with the error type.
 
     Only the type's name is kept. An error's text can carry the provider's body,
     and through it the mail."""
 
-    passed: set[str] = field(default_factory=set)
+    passing: dict[str, set[str]] = field(default_factory=dict)
     failing: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def passed(self, route: str, thread_id: str) -> None:
+        self.passing.setdefault(route, set()).add(thread_id)
 
     def hold(self, route: str, thread_id: str, exc: BaseException) -> None:
         self.failing.setdefault(route, {})[thread_id] = type(exc).__name__
@@ -115,7 +120,7 @@ class BacklogHolds:
         cleared = []
         for route in ROUTES:
             failing = evidence.failing.get(route, {})
-            passed = route in evidence.passed
+            passed = evidence.passing.get(route, set())
             if passed and len(failing) == 1:
                 failing = {}
             clock = self._clocks.get(route)
@@ -124,7 +129,9 @@ class BacklogHolds:
                     continue
                 clock = self._clocks[route] = _Clock()
             if passed:
-                clock.threads = {t: s for t, s in clock.threads.items() if t in failing}
+                clock.threads = {
+                    t: s for t, s in clock.threads.items() if failing and t not in passed
+                }
             if failing:
                 gap = now - clock.last_held_at if clock.last_held_at is not None else 0.0
                 clock.accrued += gap if 0.0 <= gap <= MAX_GAP_SECONDS else 0.0

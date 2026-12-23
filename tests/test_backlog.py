@@ -13,8 +13,12 @@ THRESHOLD = 3 * HOUR
 
 
 def evidence(passed=(), **failing):
-    """One cycle's evidence: routes that answered, and route=[threads] that failed."""
-    ev = CycleEvidence(passed=set(passed))
+    """One cycle's evidence: route=[threads] that failed, and the routes something
+    else got through; as a dict, `passed` names the threads that did."""
+    ev = CycleEvidence()
+    for route in passed:
+        for tid in passed[route] if isinstance(passed, dict) else ["another"]:
+            ev.passed(route, tid)
     for route, threads in failing.items():
         for tid in threads:
             ev.hold(route, tid, RuntimeError("x"))
@@ -72,8 +76,19 @@ class TestHoldClock:
         somebody for hours: the clock follows the threads still failing."""
         holds = BacklogHolds()
         for i in range(600):
-            holds.observe(evidence(passed=["sender"], sender=[f"t{i}", f"t{i + 1}"]), i * 60.0)
+            holds.observe(
+                evidence(passed={"sender": [f"t{i - 1}"]}, sender=[f"t{i}", f"t{i + 1}"]), i * 60.0
+            )
             assert holds.due(THRESHOLD, HOUR, i * 60.0) == []
+
+    def test_a_provider_that_answers_almost_nobody_is_a_hold(self):
+        """One request in a hundred gets through. The page shows other threads each
+        time, so the held ones are mostly not among this cycle's failures."""
+        holds = BacklogHolds()
+        for i in range(181):
+            passed = {"sender": [f"lucky{i}"]} if i % 10 == 0 else {}
+            holds.observe(evidence(passed=passed, sender=[f"t{i % 40}", f"t{i % 40 + 1}"]), i * 60.0)
+        assert holds.due(THRESHOLD, HOUR, THRESHOLD) == ["sender"]
 
     def test_threads_that_keep_failing_beside_answered_ones_are_a_hold(self):
         """Some requests answered, but these two never: 'whatever the error is'."""

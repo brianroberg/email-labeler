@@ -1160,7 +1160,7 @@ async def process_single_thread(
         # thread (the cloud/local semaphores gate only the classify calls).
         async with (fetch_sem or nullcontext()):
             thread_data = await proxy_client.get_thread(thread_id)
-        evidence.passed.add(route)
+        evidence.passed(route, thread_id)
         messages = thread_data.get("messages", [])
         if not messages:
             log.warning("Thread %s has no messages, skipping", thread_id)
@@ -1248,7 +1248,7 @@ async def process_single_thread(
                                 exc, probe_client=newsletter_classifier.cloud_llm
                             )
                         return False
-                    evidence.passed.add(route)
+                    evidence.passed(route, thread_id)
                     if halts is not None:
                         # The whole grading landed (every call answered — on_answer
                         # above already recorded each; this keeps the reset explicit
@@ -1326,7 +1326,7 @@ async def process_single_thread(
                         # strike candidate (decision D5).
                         raise AssessmentSinkError(str(exc)) from exc
                     cached_nl.assessment_written = True
-                    evidence.passed.add(route)
+                    evidence.passed(route, thread_id)
 
                 route = backlog.LABEL_WRITE
                 await label_manager.apply_newsletter_classification(
@@ -1334,7 +1334,7 @@ async def process_single_thread(
                     tier=best_tier,
                     themes=all_themes,
                 )
-                evidence.passed.add(route)
+                evidence.passed(route, thread_id)
                 if result_cache is not None:
                     result_cache.clear(thread_id)
 
@@ -1375,7 +1375,7 @@ async def process_single_thread(
             # thread, not just the query stubs.
             route = backlog.LABEL_WRITE
             await label_manager.mark_processed(all_msg_ids)
-            evidence.passed.add(route)
+            evidence.passed(route, thread_id)
             if result_cache is not None:
                 result_cache.clear(thread_id)
             log.info("Thread %s already at max priority, marking processed", thread_id)
@@ -1431,7 +1431,7 @@ async def process_single_thread(
             async with cloud_sem:
                 sender_type, sender_raw, sender_cot = await classifier.classify_sender(metadata)
             if sender_raw != "VIP":
-                evidence.passed.add(route)
+                evidence.passed(route, thread_id)
             if halts is not None and sender_raw != "VIP":
                 # The cloud provider answered Stage 1: whatever Stage 2 does (the
                 # local tier may be offline), the email function's provider serves
@@ -1450,7 +1450,7 @@ async def process_single_thread(
                 async with cloud_sem:
                     result = await classifier.classify(metadata, transcript, sender_type, sender_raw)
 
-            evidence.passed.add(route)
+            evidence.passed(route, thread_id)
             if halts is not None:
                 # Stage 2 answered too. Stage 1 already recorded its answer above;
                 # this covers the VIP path, whose only LLM call is Stage 2 (D22).
@@ -1479,7 +1479,7 @@ async def process_single_thread(
             )
             # Still mark as processed so the thread isn't retried every cycle
             await label_manager.mark_processed(all_msg_ids)
-            evidence.passed.add(route)
+            evidence.passed(route, thread_id)
             if result_cache is not None:
                 result_cache.clear(thread_id)
             return True
@@ -1489,7 +1489,7 @@ async def process_single_thread(
         # each modify_message call, so a large max_emails_per_cycle can't
         # burst one concurrent write per message.
         await label_manager.apply_classification(all_msg_ids, label, applied_sender_type)
-        evidence.passed.add(route)
+        evidence.passed(route, thread_id)
         if result_cache is not None:
             result_cache.clear(thread_id)
         log.info(
@@ -2105,7 +2105,7 @@ async def run_daemon() -> None:
             except Exception as exc:
                 evidence.hold(backlog.POLL, "poll", exc)
                 raise
-            evidence.passed.add(backlog.POLL)
+            evidence.passed(backlog.POLL, "poll")
             messages = response.get("messages", [])
 
             if proxy_lost:
