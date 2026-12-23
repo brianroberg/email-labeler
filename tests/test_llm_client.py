@@ -601,6 +601,13 @@ class TestAuthError:
             await _post_canned(cloud_client, response)
         assert not isinstance(exc_info.value, LLMAccountError)
 
+    async def test_403_with_an_absurdly_nested_body_stays_a_bare_runtime_error(self, cloud_client):
+        response = httpx.Response(
+            403, text="[" * 200_000, request=httpx.Request("POST", "https://example.com"),
+        )
+        with pytest.raises(RuntimeError, match="status 403"):
+            await _post_canned(cloud_client, response)
+
     async def test_balance_signature_wins_over_the_key(self, cloud_client):
         with pytest.raises(LLMBalanceError):
             await _post_canned(cloud_client, _mock_response(403, NOVITA_BALANCE_BODY))

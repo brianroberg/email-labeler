@@ -157,7 +157,7 @@ def _says_key_refused(response: httpx.Response) -> bool:
     """True when a 403's body says the API key itself was refused."""
     try:
         body = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     if not isinstance(body, dict):
         return False
