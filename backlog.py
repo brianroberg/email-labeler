@@ -18,7 +18,8 @@ has its own clock:
   and others failed, those that passed leave and the rest stay held, each from
   the time it was first held: a provider that answers one request in a hundred
   still holds the inbox. One thread failing alone beside an answered one is that
-  thread's problem (D5's masquerade), not a shared cause, and counts as nothing.
+  thread's problem (D5's masquerade), not a shared cause, and counts as nothing,
+  unless it belongs to a hold that was announced: that one stays open.
 * A cycle in which the route was not tried says nothing, and does not count as
   held time.
 """
@@ -126,11 +127,10 @@ class BacklogHolds:
             passed = evidence.passing.get(route, set())
             clock = self._clocks.get(route)
             if passed and len(failing) == 1:
-                # On a one-thread route this thread may be what was announced; it
-                # is still stuck, so that hold is neither over nor a new one.
+                # A thread of an ANNOUNCED hold is still stuck, so that hold is
+                # neither over nor a new one.
                 announced = clock is not None and clock.announced_from is not None
-                if not (announced and ROUTES[route].min_threads == 1
-                        and failing.keys() <= clock.threads.keys()):
+                if not (announced and failing.keys() <= clock.threads.keys()):
                     failing = {}
             if clock is None:
                 if not failing:

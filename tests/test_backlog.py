@@ -131,6 +131,36 @@ class TestHoldClock:
         holds.observe(evidence(cloud=["a", "b"]), 0.0)
         assert holds.due(THRESHOLD, HOUR, 0.0) == []
 
+    def _announced(self, *threads):
+        holds = BacklogHolds()
+        for i in range(181):
+            holds.observe(evidence(cloud=list(threads)), i * 60.0)
+        holds.attempted("cloud", landed=True, now=THRESHOLD)
+        return holds
+
+    def test_an_announced_hold_is_not_cleared_while_one_of_its_threads_still_fails(self):
+        holds = self._announced("a", "b")
+        assert holds.observe(evidence(passed={"cloud": ["a"]}, cloud=["b"]), THRESHOLD + 60) == []
+        cleared = holds.observe(evidence(passed={"cloud": ["b"]}), THRESHOLD + 120)
+        assert [route for route, _seconds in cleared] == ["cloud"]
+
+    def test_a_newcomer_failing_alone_does_not_keep_an_announced_hold_open(self):
+        holds = self._announced("a", "b")
+        cleared = holds.observe(evidence(passed={"cloud": ["a", "b"]}, cloud=["new"]), THRESHOLD + 60)
+        assert [route for route, _seconds in cleared] == ["cloud"]
+
+    def test_a_thread_that_stays_stuck_keeps_the_hold_open_through_a_later_outage(self):
+        """The accepted cost: no second push for the outage, and no false clear before it."""
+        holds = self._announced("a", "b")
+        now = THRESHOLD
+        for _ in range(300):
+            now += 60
+            assert holds.observe(evidence(passed={"cloud": ["other"]}, cloud=["b"]), now) == []
+        for _ in range(300):
+            now += 60
+            assert holds.observe(evidence(cloud=["b", "c", "d"]), now) == []
+        assert holds.due(THRESHOLD, HOUR, now) == []
+
     def test_a_cycle_longer_than_the_gap_limit_counts_in_full(self):
         """The daemon was at work the whole time: only the idle part of a gap can
         be a daemon that was not running."""
