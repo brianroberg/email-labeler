@@ -131,6 +131,17 @@ class TestHoldClock:
         holds.observe(evidence(cloud=["a", "b"]), 0.0)
         assert holds.due(THRESHOLD, HOUR, 0.0) == []
 
+    def test_a_cycle_longer_than_the_gap_limit_counts_in_full(self):
+        """The daemon was at work the whole time: only the idle part of a gap can
+        be a daemon that was not running."""
+        holds = BacklogHolds()
+        cycle = evidence(cloud=["a", "b"])
+        holds.observe(cycle, 0.0, busy=2 * HOUR)
+        holds.observe(cycle, 2 * HOUR + 60, busy=2 * HOUR)
+        assert holds.due(THRESHOLD, HOUR, 2 * HOUR + 60) == []
+        holds.observe(cycle, 4 * HOUR + 120, busy=2 * HOUR)
+        assert holds.due(THRESHOLD, HOUR, 4 * HOUR + 120) == ["cloud"]
+
     def test_routes_have_separate_clocks(self):
         holds = BacklogHolds()
         run(holds, evidence(grading=["n"], passed=["cloud"]), 0.0, THRESHOLD)

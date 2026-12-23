@@ -829,6 +829,7 @@ async def report_held_backlog(
     threshold: float,
     retry_interval: float,
     now: float,
+    busy: float = 0.0,
 ) -> None:
     """Feed one cycle to the held-backlog clocks and push what they show (D24):
     once when a shared cause has held mail for ``threshold`` seconds, once when
@@ -836,7 +837,7 @@ async def report_held_backlog(
     strike, no label. A push that did not land is tried again once per
     ``retry_interval``. Nothing raised here reaches the poll loop."""
     try:
-        for route, seconds in holds.observe(evidence, now):
+        for route, seconds in holds.observe(evidence, now, busy):
             title, body = cleared_message(backlog.ROUTES[route].label, seconds)
             log.info("%s", body)
             await notifier.send(title, body, priority="default")
@@ -1995,11 +1996,11 @@ async def run_daemon() -> None:
     holds = load_notify_state(notify_state_path, halts)
     notify_state = NotifyStateFile(notify_state_path)
 
-    async def report_cycle(evidence: backlog.CycleEvidence) -> None:
+    async def report_cycle(evidence: backlog.CycleEvidence, busy: float = 0.0) -> None:
         await report_held_backlog(
             holds, evidence, halts, notifier,
             threshold=held_backlog_push_seconds, retry_interval=halt_probe_interval,
-            now=time.time(),
+            now=time.time(), busy=busy,
         )
         notify_state.save(halts, holds)
 
@@ -2229,7 +2230,7 @@ async def run_daemon() -> None:
 
         # After the cycle's own work and outside its try: a poll that failed is
         # evidence too.
-        await report_cycle(evidence)
+        await report_cycle(evidence, busy=time.monotonic() - now)
 
         await asyncio.sleep(backoff)
 

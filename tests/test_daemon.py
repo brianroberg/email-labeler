@@ -2925,9 +2925,10 @@ class TestHaltNotificationWiring:
             process_mock=_strike_email_with(client),
             cycles=3,
             # Trip at t=1020 (poll head 1010 + the trip's own monotonic() call);
-            # first push attempt at the next head (1030, fails); at 1040 the
-            # probe is due (20 s >= 15) and answers — the retry belongs there.
-            daemon_overrides={"halt_probe_interval_seconds": 15}, clock_step=10.0,
+            # the end of that cycle reads 1030; first push attempt at the next
+            # head (1040, fails); at 1050 the probe is due (30 s >= 25) and
+            # answers — the retry belongs there.
+            daemon_overrides={"halt_probe_interval_seconds": 25}, clock_step=10.0,
         )
         titles = [c.args[0] for c in fake.send.await_args_list]
         assert titles == [
@@ -2965,10 +2966,10 @@ class TestHaltNotificationWiring:
             ]}],
             process_mock=_strike_email_with(client),
             cycles=6,
-            daemon_overrides={"halt_probe_interval_seconds": 15}, clock_step=10.0,
+            daemon_overrides={"halt_probe_interval_seconds": 25}, clock_step=10.0,
         )
-        # Heads at 1030 (first attempt), 1040 (probe due: retry, then probe),
-        # 1050 (nothing), 1060 (retry, then probe), 1070 (nothing).
+        # Heads at 1040 (first attempt), 1050 (probe due: retry, then probe),
+        # 1060 and 1070 (nothing), 1080 (retry, then probe).
         assert events == ["send", "send", "probe", "send", "probe"]
         assert fake.send.await_count == 3
 

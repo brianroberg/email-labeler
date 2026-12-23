@@ -342,6 +342,19 @@ class TestWhatCountsAsEvidence:
         assert len(world.inbox) > 100
         assert world.titles == [HELD]
 
+    async def test_requests_that_wait_for_hours_are_announced(self, world):
+        """A 429 with a long Retry-After makes one poll cycle last over an hour."""
+        world.add("service")
+        world.add("service")
+
+        def cloud(t, prompt):
+            world.clock.now += 2400
+            return _status(429, {"error": "x"})
+
+        world.cloud = cloud
+        await world.run(2 * DAY)
+        assert world.titles == [HELD]
+
     async def test_a_fault_that_moves_from_the_sender_check_to_labeling_is_one_fault(self, world):
         """Same provider, no mail labeled in between: nothing has cleared."""
         world.arrivals = lambda t: ["service"] if t % HOUR == 0 else []

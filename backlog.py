@@ -27,9 +27,9 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-# Longest time between two failing cycles that still counts as held. Above the
-# poll loop's longest backoff (10 x poll_interval) plus a slow cycle; a longer gap
-# is a stopped daemon, about which nothing is known.
+# Longest idle time between two failing cycles that still counts as held. Above the
+# poll loop's longest backoff (10 x poll_interval); a longer one is a daemon that
+# was stopped, about which nothing is known. The time a cycle takes is not idle.
 MAX_GAP_SECONDS = 3600.0
 
 EMAIL = "email triage"
@@ -115,9 +115,11 @@ class BacklogHolds:
     def __init__(self) -> None:
         self._clocks: dict[str, _Clock] = {}
 
-    def observe(self, evidence: CycleEvidence, now: float) -> list[tuple[str, float]]:
-        """Take in one cycle. Returns (route, seconds held) for each ANNOUNCED hold
-        that this cycle ended."""
+    def observe(
+        self, evidence: CycleEvidence, now: float, busy: float = 0.0
+    ) -> list[tuple[str, float]]:
+        """Take in one cycle that ended ``now`` and took ``busy`` seconds.
+        Returns (route, seconds held) for each ANNOUNCED hold that it ended."""
         cleared = []
         for route in ROUTES:
             failing = evidence.failing.get(route, {})
@@ -134,8 +136,9 @@ class BacklogHolds:
                     t: s for t, s in clock.threads.items() if failing and t not in passed
                 }
             if failing:
-                gap = now - clock.last_held_at if clock.last_held_at is not None else 0.0
-                clock.accrued += gap if 0.0 <= gap <= MAX_GAP_SECONDS else 0.0
+                if clock.last_held_at is not None:
+                    idle = now - clock.last_held_at - busy
+                    clock.accrued += busy + (idle if 0.0 <= idle <= MAX_GAP_SECONDS else 0.0)
                 clock.causes = sorted(set(failing.values()))
                 for tid in failing:
                     clock.threads.setdefault(tid, clock.accrued)
