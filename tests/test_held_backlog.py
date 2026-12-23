@@ -18,7 +18,12 @@ import pytest
 import daemon
 from daemon import load_config
 from labeler import LabelManager
-from proxy_client import ProxyForbiddenError, ProxyUnavailableError
+from proxy_client import (
+    ProxyAuthError,
+    ProxyError,
+    ProxyForbiddenError,
+    ProxyUnavailableError,
+)
 
 HOUR = 3600
 DAY = 24 * HOUR
@@ -77,6 +82,7 @@ class World:
         self.local = lambda t, prompt: _answer("FYI")
         self.grader = lambda t, prompt: _answer("NO_STORIES")
         self.poll = lambda t: None
+        self.verify = None  # the startup label check; None: fails as the poll does
         self.write = lambda t: None
         self.arrivals = lambda t: []
         self.page = 10
@@ -168,10 +174,17 @@ class World:
         def label_manager(proxy_client, config, write_sem):
             manager = LabelManager(proxy_client=proxy_client, config=config, write_sem=write_sem)
             manager.label_ids = _AnyLabel()
+
+            async def verify_labels():
+                fault = (self.verify or self.poll)(self._elapsed())
+                if fault:
+                    raise fault
+                return []
+
+            manager.verify_labels = verify_labels
             return manager
 
         mp.setattr(daemon, "LabelManager", label_manager)
-        mp.setattr(daemon, "verify_labels_with_retry", AsyncMock(return_value=[]))
 
         notifier = MagicMock(enabled=True)
 
@@ -189,8 +202,10 @@ class World:
                 raise _Stop
 
         mp.setattr(daemon.asyncio, "sleep", sleep)
-        with pytest.raises(_Stop):
+        try:
             await daemon.run_daemon()
+        except _Stop:
+            pass
 
     @property
     def waiting(self):
@@ -355,11 +370,44 @@ class TestTheSleepingLaptop:
 class TestOtherSharedCauses:
     async def test_an_unreachable_proxy_is_announced_once_and_cleared(self, world):
         world.add("service")
-        world.poll = lambda t: ProxyUnavailableError("down") if t < 10 * HOUR else None
+        world.poll = lambda t: ProxyUnavailableError("down") if STEP < t < 10 * HOUR else None
+        world.write = lambda t: ProxyUnavailableError("down") if t < 10 * HOUR else None
         await world.run(12 * HOUR)
         assert world.titles == [HELD, CLEARED]
         assert "Reading the inbox" in world.pushes[0][1]
         assert world.inbox == {}
+
+    async def test_a_proxy_that_is_down_when_the_daemon_starts_is_announced(self, world):
+        """The label check at startup waits for the proxy outside the poll loop."""
+        world.add("service")
+        world.poll = lambda t: ProxyUnavailableError("down") if t < 10 * HOUR else None
+        await world.run(12 * HOUR)
+        assert world.titles == [HELD, CLEARED]
+        assert world.inbox == {}
+
+    async def test_a_restart_into_a_proxy_outage_goes_on_counting(self, world):
+        world.poll = lambda t: ProxyUnavailableError("down") if t >= STEP else None
+        await world.run(2 * HOUR)
+        await world.run(HOUR + 3 * STEP)
+        assert world.titles == [HELD]
+
+    async def test_a_refused_proxy_key_in_a_restart_loop_is_announced_once(self, world):
+        """The daemon exits at startup on this one, so no process lives for long."""
+        world.poll = lambda t: ProxyAuthError("refused")
+        for _restart in range(40):
+            with pytest.raises(ProxyAuthError):
+                await world.run(DAY)
+            world.clock.now += STEP
+        assert world.titles == [HELD]
+
+    async def test_passing_the_label_check_does_not_clear_a_failing_poll(self, world):
+        """Labels can be listed while the poll itself is rejected: only a poll
+        answers for the poll, or each restart would start the count again."""
+        world.poll = lambda t: ProxyError("bad query")
+        world.verify = lambda t: None
+        for _restart in range(4):
+            await world.run(HOUR)
+        assert world.titles == [HELD]
 
     async def test_failing_label_writes_are_announced(self, world):
         world.add("service")

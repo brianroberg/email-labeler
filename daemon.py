@@ -14,6 +14,7 @@ import sys
 import time
 import tomllib
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -1707,6 +1708,7 @@ async def verify_labels_with_retry(
     label_manager: LabelManager,
     initial_backoff: int = 5,
     max_backoff: int = 60,
+    on_failure: "Callable[[Exception], Awaitable[None]] | None" = None,
 ) -> list[str]:
     """Verify required Gmail labels, waiting out a transiently-unreachable proxy.
 
@@ -1732,6 +1734,10 @@ async def verify_labels_with_retry(
     do NOT catch), a bad key (``ProxyAuthError``), a blocked op
     (``ProxyForbiddenError``), or a programming error.
 
+    ``on_failure`` is awaited for every failed attempt, permanent ones included,
+    before the wait or the raise: this waits outside the poll loop, so without
+    it an outage that is there at startup would go unreported (D24).
+
     Returns the list of missing label names (see LabelManager.verify_labels).
     """
     proxy_url = label_manager.proxy.proxy_url
@@ -1746,8 +1752,14 @@ async def verify_labels_with_retry(
                 type(exc).__name__,
                 backoff,
             )
+            if on_failure is not None:
+                await on_failure(exc)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, max_backoff)
+        except Exception as exc:
+            if on_failure is not None:
+                await on_failure(exc)
+            raise
 
 
 def preflight_assessment_sink(output_file: str) -> None:
@@ -1964,8 +1976,23 @@ async def run_daemon() -> None:
     holds = load_notify_state(notify_state_path, halts)
     notify_state = NotifyStateFile(notify_state_path)
 
+    async def report_cycle(evidence: backlog.CycleEvidence) -> None:
+        await report_held_backlog(
+            holds, evidence, halts, notifier,
+            threshold=held_backlog_push_seconds, retry_interval=halt_probe_interval,
+            now=time.time(),
+        )
+        notify_state.save(halts, holds)
+
+    async def report_startup_failure(exc: Exception) -> None:
+        # No mail is read while this lasts, just as when the poll fails. Its
+        # success is not reported as a pass: the first poll answers for the poll.
+        evidence = backlog.CycleEvidence()
+        evidence.hold(backlog.POLL, "poll", exc)
+        await report_cycle(evidence)
+
     # Wait for a transiently-unreachable api-proxy to come up, then verify labels.
-    missing = await verify_labels_with_retry(label_manager)
+    missing = await verify_labels_with_retry(label_manager, on_failure=report_startup_failure)
     if missing:
         log.error("Missing Gmail labels: %s", missing)
         log.error("Create these labels manually in Gmail before running the daemon.")
@@ -2183,12 +2210,7 @@ async def run_daemon() -> None:
 
         # After the cycle's own work and outside its try: a poll that failed is
         # evidence too.
-        await report_held_backlog(
-            holds, evidence, halts, notifier,
-            threshold=held_backlog_push_seconds, retry_interval=halt_probe_interval,
-            now=time.time(),
-        )
-        notify_state.save(halts, holds)
+        await report_cycle(evidence)
 
         await asyncio.sleep(backoff)
 
