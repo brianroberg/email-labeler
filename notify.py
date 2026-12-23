@@ -98,6 +98,43 @@ def resume_message(function: str, downtime_seconds: float) -> tuple[str, str]:
     return title, body
 
 
+# Error types in the operator's words (decision D24). A type that is not listed is
+# named as it is; an error's own text is not used, since it can carry the
+# provider's body.
+_CAUSES = {
+    "LLMUnavailableError": "the model provider is unreachable, rate-limiting or answering "
+    "with a server error",
+    "LLMBalanceError": "the model provider reports the account out of funds",
+    "LLMAuthError": "the model provider refuses the API key",
+    "LLMContentError": "the model's answers are unusable (empty, cut off or not a label)",
+    "TimeoutError": "requests are timing out",
+    "RuntimeError": "the model provider rejects the requests",
+    "ProxyUnavailableError": "the api-proxy is unreachable or answering with a server error",
+    "ProxyAuthError": "the api-proxy refuses the labeler's key",
+    "AssessmentSinkError": "the file cannot be written",
+}
+
+
+def held_message(route: str, causes: list[str], threads: int, seconds: float) -> tuple[str, str]:
+    """(title, body) for the push that says a shared cause is holding mail back."""
+    reasons = "; ".join(_CAUSES.get(c, f"unexpected error ({c})") for c in causes)
+    return "email-labeler: mail is being held", "\n".join([
+        f"{route} has been failing for {format_downtime(seconds)}.",
+        f"Cause as the daemon sees it: {reasons or 'unknown'}.",
+        f"Failing in the latest cycle: {threads}.",
+        "The mail stays in the inbox and is retried every cycle. The daemon's log has "
+        "the details. One more message follows when this clears.",
+    ])
+
+
+def cleared_message(route: str, seconds: float) -> tuple[str, str]:
+    """(title, body) for the push that says an announced hold is over."""
+    return (
+        "email-labeler: held mail is moving again",
+        f"{route} works again after {format_downtime(seconds)} of failures.",
+    )
+
+
 class HaltNotifier:
     """Sends ntfy pushes; disabled (no-op) when the URL or token is missing."""
 

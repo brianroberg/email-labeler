@@ -2307,6 +2307,7 @@ async def run_poll_cycles(
     elif newsletter_output_file is not None:
         config["newsletter"]["output_file"] = str(newsletter_output_file)
     config["daemon"]["healthcheck_file"] = str(tmp_path / "healthcheck")
+    config["daemon"]["notify_state_file"] = str(tmp_path / "notify-state.json")
     if daemon_overrides:
         config["daemon"].update(daemon_overrides)
     monkeypatch.setattr(daemon, "load_config", lambda: config)

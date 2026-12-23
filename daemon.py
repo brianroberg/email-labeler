@@ -7,6 +7,7 @@ Privacy invariant: Person email bodies NEVER leave the local network.
 """
 
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -20,6 +21,7 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 
+import backlog
 from classifier import EmailClassifier, EmailLabel, SenderType, ThreadMetadata
 from config_utils import substitute_env_vars
 from gmail_utils import decode_body, get_header
@@ -46,7 +48,14 @@ from newsletter import (
     sink_writability_warning,
     write_assessment,
 )
-from notify import HaltNotifier, format_downtime, halt_message, resume_message
+from notify import (
+    HaltNotifier,
+    cleared_message,
+    format_downtime,
+    halt_message,
+    held_message,
+    resume_message,
+)
 from proxy_client import (
     TRANSIENT_TRANSPORT_ERRORS,
     GmailProxyClient,
@@ -238,13 +247,15 @@ class CycleFailure:
     threads failing with the same signature in one cycle look like one shared
     cause, not two coincidental poison threads. ``provider_shaped`` entries
     (proxy/LLM unavailability) never strike; they exist so the attribution can
-    spot the single-thread masquerade (see MasqueradeTracker).
+    spot the single-thread masquerade (see MasqueradeTracker). ``blamed`` is
+    set by the attribution on the entries it struck.
     """
 
     thread_id: str
     ids_to_mark: list[str]
     signature: str
     provider_shaped: bool = False
+    blamed: bool = False
 
 
 class MasqueradeTracker:
@@ -450,6 +461,10 @@ class DaemonHalt:
         # been made — last_notify_attempt_at records that first attempt.
         self.notified = False
         self.last_notify_attempt_at: float | None = None
+        # The kind of fault (type name) a previous process of this container
+        # announced and that no answer has ended since (D24): the same halt found
+        # again after a restart is not announced again.
+        self.announced_before: str | None = None
 
     def trip(
         self,
@@ -468,6 +483,9 @@ class DaemonHalt:
                 # (hours to days). Same object, so `halt.fault is exc` still holds.
                 fault.__traceback__ = None
             self.fault = fault
+            self.notified = self.announced_before is not None and (
+                self.announced_before == type(fault).__name__
+            )
             self.probe_client = probe_client
             self.tripped_at = time.monotonic() if now is None else now
             self.tripped_wall = time.time()
@@ -505,6 +523,14 @@ class DaemonHalt:
         probe resumes a halted function)."""
         self.consecutive_faults = 0
         self._streak_cloud_client = None
+        self.announced_before = None
+
+    @property
+    def announced_kind(self) -> str | None:
+        """What a restarted daemon has to know was announced (None: nothing)."""
+        if self.notified:
+            return type(self.fault).__name__
+        return self.announced_before
 
     def clear(self) -> None:
         """Resume: the probe got an answer. Back to the untripped initial state."""
@@ -518,6 +544,7 @@ class DaemonHalt:
         self.last_probe_at = None
         self.notified = False
         self.last_notify_attempt_at = None
+        self.announced_before = None
 
     @property
     def tripped(self) -> bool:
@@ -726,6 +753,95 @@ async def notify_resumes(notifier: HaltNotifier, resumed: list[tuple[str, float]
         log.warning("Resume notification failed (%s: %s)", type(exc).__name__, exc)
 
 
+def load_notify_state(path: Path | None, halts: FunctionHalts) -> backlog.BacklogHolds:
+    """Read back what the previous process of this container had announced and
+    counted (D24): halts into *halts*, held-backlog clocks as the return value.
+    A missing file is a new container. An unusable one is ignored, with a WARNING."""
+    if path is None:
+        return backlog.BacklogHolds()
+    try:
+        state = json.loads(path.read_text())
+        holds = backlog.BacklogHolds.from_state(state["holds"])
+        announced = {name: state["halts"].get(name) for name, _slot in halts.enabled_slots()}
+    except FileNotFoundError:
+        return backlog.BacklogHolds()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        log.warning("Ignoring unusable notify state in %s (%s)", path, type(exc).__name__)
+        return backlog.BacklogHolds()
+    for name, slot in halts.enabled_slots():
+        slot.announced_before = announced[name]
+    return holds
+
+
+class NotifyStateFile:
+    """Writes the state ``load_notify_state`` reads, when it has changed. A file
+    that cannot be written costs only the memory across a restart: one WARNING,
+    and the daemon goes on."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self._written: str | None = None
+        self._warned = False
+
+    def save(self, halts: FunctionHalts, holds: backlog.BacklogHolds) -> None:
+        if self.path is None:
+            return
+        text = json.dumps({
+            "halts": {name: slot.announced_kind for name, slot in halts.enabled_slots()},
+            "holds": holds.to_state(),
+        })
+        if text == self._written:
+            return
+        try:
+            # Replaced in one step: a process killed here leaves the old file whole.
+            partial = self.path.with_name(self.path.name + ".partial")
+            partial.write_text(text)
+            partial.replace(self.path)
+        except OSError as exc:
+            if not self._warned:
+                log.warning("Cannot save the notify state to %s: %s", self.path, exc)
+                self._warned = True
+            return
+        self._written = text
+        self._warned = False
+
+
+async def report_held_backlog(
+    holds: backlog.BacklogHolds,
+    evidence: backlog.CycleEvidence,
+    halts: FunctionHalts,
+    notifier: HaltNotifier,
+    *,
+    threshold: float,
+    retry_interval: float,
+    now: float,
+) -> None:
+    """Feed one cycle to the held-backlog clocks and push what they show (D24):
+    once when a shared cause has held mail for ``threshold`` seconds, once when
+    that clears. It reads the cycle's outcome and changes nothing about it: no
+    strike, no label. A push that did not land is tried again once per
+    ``retry_interval``. Nothing raised here reaches the poll loop."""
+    try:
+        for route, seconds in holds.observe(evidence, now):
+            title, body = cleared_message(backlog.ROUTES[route].label, seconds)
+            log.info("%s", body)
+            await notifier.send(title, body, priority="default")
+        for name, slot in halts.enabled_slots():
+            if slot.tripped:
+                holds.forget(name)
+        for route in holds.due(threshold, retry_interval, now):
+            title, body = held_message(
+                backlog.ROUTES[route].label, holds.causes(route), holds.failing_now(route),
+                holds.held_for(route),
+            )
+            log.error("Mail is being held — %s", " ".join(body.splitlines()))
+            landed = await notifier.send(title, body, priority="default")
+            # With notifications off the line above is the whole report.
+            holds.attempted(route, now, landed=landed or not notifier.enabled)
+    except Exception as exc:  # noqa: BLE001 — a notification must never fail the daemon
+        log.warning("Held-backlog report failed (%s: %s)", type(exc).__name__, exc)
+
+
 def attribute_cycle_failures(
     thread_items: list[tuple[str, list[str]]],
     results: list,
@@ -796,6 +912,7 @@ def attribute_cycle_failures(
             ", ".join(sorted({f.signature for f in shared})),
         )
     for f in striking:
+        f.blamed = True
         failure_tracker.record_failure(f.thread_id)
 
     # Masquerade bookkeeping (D5): success clears; exactly one provider-shaped
@@ -949,6 +1066,7 @@ async def process_single_thread(
     local_deferrals: list[str] | None = None,
     halts: "FunctionHalts | None" = None,
     result_cache: "ResultCache | None" = None,
+    evidence: "backlog.CycleEvidence | None" = None,
 ) -> bool:
     """Process a single thread through the classification pipeline.
 
@@ -986,6 +1104,10 @@ async def process_single_thread(
     function is halted defers (returns False) without a CycleFailure — a halt
     is a deferral, not a failure to attribute.
 
+    ``evidence`` collects, for the held-backlog clocks (D24), which steps this
+    thread got through and at which one a failure stopped it. It is a report
+    only: nothing here reads it back.
+
     Args:
         thread_id: Gmail thread ID.
         msg_ids: List of message IDs in the thread (from list_messages stubs).
@@ -1006,6 +1128,10 @@ async def process_single_thread(
     # the query (otherwise unmarked siblings re-surface it and the retry loop the
     # give-up exists to break never converges).
     ids_to_mark = msg_ids
+    if evidence is None:
+        evidence = backlog.CycleEvidence()
+    # The step under way, so that a failure is reported against the right one.
+    route = backlog.FETCH
     try:
         # Nothing this daemon still does can succeed: every enabled function is
         # halted (each one's provider refuses the whole account), so don't
@@ -1020,6 +1146,7 @@ async def process_single_thread(
         # thread (the cloud/local semaphores gate only the classify calls).
         async with (fetch_sem or nullcontext()):
             thread_data = await proxy_client.get_thread(thread_id)
+        evidence.passed.add(route)
         messages = thread_data.get("messages", [])
         if not messages:
             log.warning("Thread %s has no messages, skipping", thread_id)
@@ -1075,6 +1202,7 @@ async def process_single_thread(
                 else:
                     transcript = format_thread_transcript(messages, max_thread_chars)
 
+                    route = backlog.GRADING
                     try:
                         async with cloud_sem:
                             # Grading is several LLM calls; each one the provider
@@ -1100,11 +1228,13 @@ async def process_single_thread(
                         # consecutive fault trips the slot; the poll loop's
                         # re-probe of the newsletter client clears it).
                         log.error("Newsletter thread %s deferred — %s", thread_id, exc)
+                        evidence.hold(route, thread_id, exc)
                         if halts is not None:
                             halts.newsletter.record_account_error(
                                 exc, probe_client=newsletter_classifier.cloud_llm
                             )
                         return False
+                    evidence.passed.add(route)
                     if halts is not None:
                         # The whole grading landed (every call answered — on_answer
                         # above already recorded each; this keeps the reset explicit
@@ -1149,6 +1279,7 @@ async def process_single_thread(
                 # re-grades and re-appends; D18's newest-timestamp dedup on read
                 # is the backstop for that record.
                 if newsletter_output_file and not cached_nl.assessment_written:
+                    route = backlog.SINK
                     try:
                         write_assessment(
                             output_file=newsletter_output_file,
@@ -1181,12 +1312,15 @@ async def process_single_thread(
                         # strike candidate (decision D5).
                         raise AssessmentSinkError(str(exc)) from exc
                     cached_nl.assessment_written = True
+                    evidence.passed.add(route)
 
+                route = backlog.LABEL_WRITE
                 await label_manager.apply_newsletter_classification(
                     message_ids=all_msg_ids,
                     tier=best_tier,
                     themes=all_themes,
                 )
+                evidence.passed.add(route)
                 if result_cache is not None:
                     result_cache.clear(thread_id)
 
@@ -1225,7 +1359,9 @@ async def process_single_thread(
             # as the no-downgrade branch below). ids_to_mark was upgraded to all_msg_ids
             # above the priority check, so a failed write here gives up on the whole
             # thread, not just the query stubs.
+            route = backlog.LABEL_WRITE
             await label_manager.mark_processed(all_msg_ids)
+            evidence.passed.add(route)
             if result_cache is not None:
                 result_cache.clear(thread_id)
             log.info("Thread %s already at max priority, marking processed", thread_id)
@@ -1277,8 +1413,11 @@ async def process_single_thread(
             transcript = format_thread_transcript(messages, max_thread_chars)
 
             # Stage 1: classify sender (always cloud LLM)
+            route = backlog.SENDER
             async with cloud_sem:
                 sender_type, sender_raw, sender_cot = await classifier.classify_sender(metadata)
+            if sender_raw != "VIP":
+                evidence.passed.add(route)
             if halts is not None and sender_raw != "VIP":
                 # The cloud provider answered Stage 1: whatever Stage 2 does (the
                 # local tier may be offline), the email function's provider serves
@@ -1289,12 +1428,15 @@ async def process_single_thread(
 
             # Stage 2: classify email (routed by sender type)
             if sender_type == SenderType.PERSON:
+                route = backlog.PERSON_LABEL
                 async with local_sem:
                     result = await classifier.classify(metadata, transcript, sender_type, sender_raw)
             else:
+                route = backlog.SERVICE_LABEL
                 async with cloud_sem:
                     result = await classifier.classify(metadata, transcript, sender_type, sender_raw)
 
+            evidence.passed.add(route)
             if halts is not None:
                 # Stage 2 answered too. Stage 1 already recorded its answer above;
                 # this covers the VIP path, whose only LLM call is Stage 2 (D22).
@@ -1309,6 +1451,7 @@ async def process_single_thread(
                     thread_id, fingerprint, CachedEmailResult(label, applied_sender_type)
                 )
 
+        route = backlog.LABEL_WRITE
         # Enforce no-downgrade
         new_priority = _get_priority(label)
         if existing_priority is not None and existing_priority >= new_priority:
@@ -1320,6 +1463,7 @@ async def process_single_thread(
             )
             # Still mark as processed so the thread isn't retried every cycle
             await label_manager.mark_processed(all_msg_ids)
+            evidence.passed.add(route)
             if result_cache is not None:
                 result_cache.clear(thread_id)
             return True
@@ -1329,6 +1473,7 @@ async def process_single_thread(
         # each modify_message call, so a large max_emails_per_cycle can't
         # burst one concurrent write per message.
         await label_manager.apply_classification(all_msg_ids, label, applied_sender_type)
+        evidence.passed.add(route)
         if result_cache is not None:
             result_cache.clear(thread_id)
         log.info(
@@ -1344,7 +1489,7 @@ async def process_single_thread(
             log.debug("Thread %s CoT — label: %s", thread_id, result.label_cot)
         return True
 
-    except AssessmentSinkError:
+    except AssessmentSinkError as exc:
         # The assessments sink itself failed — a read-only bind mount, a full
         # disk, bad permissions. Shared cause (decision D5's sink corollary):
         # the disk is the problem, not this newsletter, so it never counts
@@ -1354,6 +1499,7 @@ async def process_single_thread(
         # ERROR line at the raise site (with the resolved path) already fired,
         # and with the ResultCache (issue #29) the retry re-attempts only the
         # JSONL write: the grading is cached, so "forever" costs no LLM spend.
+        evidence.hold(route, thread_id, exc)
         return False
     except LLMUnavailableError as exc:
         # LLM endpoint can't serve requests right now — unreachable, dropped
@@ -1377,6 +1523,7 @@ async def process_single_thread(
                 local_deferrals.append(thread_id)
         else:
             log.warning("LLM unavailable processing thread %s: %s", thread_id, exc)
+            evidence.hold(route, thread_id, exc)
             if cycle_failures is not None:
                 cycle_failures.append(CycleFailure(
                     thread_id, ids_to_mark, type(exc).__qualname__, provider_shaped=True,
@@ -1394,6 +1541,7 @@ async def process_single_thread(
         # MasqueradeTracker and escalate with a distinct repeated ERROR, retried
         # forever rather than abandoned.
         log.warning("api-proxy unavailable processing thread %s: %s", thread_id, exc)
+        evidence.hold(route, thread_id, exc)
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(
                 thread_id, ids_to_mark, type(exc).__qualname__, provider_shaped=True,
@@ -1419,6 +1567,7 @@ async def process_single_thread(
         # one does it's still a transient outage — provider-shaped (D5): retry next
         # cycle, never strike.
         log.warning("Connection error processing thread %s: %s", thread_id, exc)
+        evidence.hold(route, thread_id, exc)
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(
                 thread_id, ids_to_mark, type(exc).__qualname__, provider_shaped=True,
@@ -1430,6 +1579,11 @@ async def process_single_thread(
         # correlation blames the thread, so one huge thread can't be retried
         # forever. (Connect/pool timeouts are LLMUnavailableError, handled above.)
         log.error("Timeout processing thread %s: %s", thread_id, exc)
+        if route != backlog.PERSON_LABEL:
+            # A laptop that goes to sleep in the middle of an answer times out
+            # too, so for the held-backlog clocks a slow local model counts as an
+            # unreachable one: routine (issue #24).
+            evidence.hold(route, thread_id, exc)
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(thread_id, ids_to_mark, type(exc).__qualname__))
         return False
@@ -1447,6 +1601,7 @@ async def process_single_thread(
         # on that slot (D4), and even then a cloud client seen earlier in the
         # streak is preferred (DaemonHalt.record_account_error).
         log.error("Thread %s deferred — %s", thread_id, exc)
+        evidence.hold(route, thread_id, exc)
         if halts is not None:
             probe_client = (
                 classifier.local_llm if exc.tier == "local" else classifier.cloud_llm
@@ -1458,6 +1613,7 @@ async def process_single_thread(
         # unusable reply (LLMContentError): a strike candidate under the cycle
         # attribution (D5).
         log.error("Thread %s: %s", thread_id, exc)
+        evidence.hold(route, thread_id, exc)
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(thread_id, ids_to_mark, type(exc).__qualname__))
         return False
@@ -1467,6 +1623,7 @@ async def process_single_thread(
         # while a code bug failing every thread the same way correlates to
         # shared-cause (no strikes, loud, backlog kept).
         log.exception("Error processing thread %s", thread_id)
+        evidence.hold(route, thread_id, exc)
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(thread_id, ids_to_mark, type(exc).__qualname__))
         return False
@@ -1783,6 +1940,9 @@ async def run_daemon() -> None:
         halt_probe_interval_default = positive_int_setting(
             daemon_config, "halt_probe_interval_seconds", 3600
         )
+        held_backlog_push_seconds = positive_int_setting(
+            daemon_config, "held_backlog_push_seconds", 10800
+        )
     except ValueError as exc:
         log.error("%s", exc)
         sys.exit(1)
@@ -1797,6 +1957,12 @@ async def run_daemon() -> None:
     # Push on halt and on resume (D22). Disabled — one WARNING here, then
     # no-ops — unless NTFY_URL and NTFY_TOKEN are both set.
     notifier = HaltNotifier.from_env()
+    # What was announced before a restart of this container, and how long mail
+    # had been held by then (D24).
+    notify_state_path = daemon_config.get("notify_state_file")
+    notify_state_path = Path(notify_state_path) if notify_state_path else None
+    holds = load_notify_state(notify_state_path, halts)
+    notify_state = NotifyStateFile(notify_state_path)
 
     # Wait for a transiently-unreachable api-proxy to come up, then verify labels.
     missing = await verify_labels_with_retry(label_manager)
@@ -1831,6 +1997,7 @@ async def run_daemon() -> None:
         await notify_new_halts(halts, notifier, halt_probe_interval, now)
         resumed = await reprobe_halts(halts, now, halt_probe_interval)
         await notify_resumes(notifier, resumed)
+        notify_state.save(halts, holds)
         if narrowed_by_halt and not halts.email.tripped:
             # Email triage resumed: its backlog must be fetched again.
             gmail_query = base_query
@@ -1884,8 +2051,14 @@ async def run_daemon() -> None:
                     "function: %s",
                     gmail_query,
                 )
+        evidence = backlog.CycleEvidence()
         try:
-            response = await proxy_client.list_messages(q=gmail_query, max_results=max_emails)
+            try:
+                response = await proxy_client.list_messages(q=gmail_query, max_results=max_emails)
+            except Exception as exc:
+                evidence.hold(backlog.POLL, "poll", exc)
+                raise
+            evidence.passed.add(backlog.POLL)
             messages = response.get("messages", [])
 
             if proxy_lost:
@@ -1930,6 +2103,7 @@ async def run_daemon() -> None:
                         local_deferrals=local_deferrals,
                         halts=halts,
                         result_cache=result_cache,
+                        evidence=evidence,
                     )
                     for tid, msg_ids in thread_items
                 ),
@@ -1940,6 +2114,7 @@ async def run_daemon() -> None:
             struck_out = attribute_cycle_failures(
                 thread_items, results, cycle_failures, failure_tracker, masquerade_tracker,
             )
+            evidence.release(f.thread_id for f in cycle_failures if f.blamed)
             for entry in struck_out:
                 await _mark_thread_attempted(
                     entry.thread_id, entry.ids_to_mark, failure_tracker, label_manager,
@@ -2005,6 +2180,15 @@ async def run_daemon() -> None:
             log.exception("Error in poll cycle")
             backoff = min(backoff * 2, poll_interval * 10)
             idle_state.reset()
+
+        # After the cycle's own work and outside its try: a poll that failed is
+        # evidence too.
+        await report_held_backlog(
+            holds, evidence, halts, notifier,
+            threshold=held_backlog_push_seconds, retry_interval=halt_probe_interval,
+            now=time.time(),
+        )
+        notify_state.save(halts, holds)
 
         await asyncio.sleep(backoff)
 
