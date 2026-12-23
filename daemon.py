@@ -1427,10 +1427,10 @@ async def process_single_thread(
             transcript = format_thread_transcript(messages, max_thread_chars)
 
             # Stage 1: classify sender (always cloud LLM)
-            route = backlog.SENDER
+            route = backlog.CLOUD
             async with cloud_sem:
                 sender_type, sender_raw, sender_cot = await classifier.classify_sender(metadata)
-            if sender_raw != "VIP":
+            if sender_raw != "VIP" and sender_type == SenderType.PERSON:
                 evidence.passed(route, thread_id)
             if halts is not None and sender_raw != "VIP":
                 # The cloud provider answered Stage 1: whatever Stage 2 does (the
@@ -1446,7 +1446,6 @@ async def process_single_thread(
                 async with local_sem:
                     result = await classifier.classify(metadata, transcript, sender_type, sender_raw)
             else:
-                route = backlog.SERVICE_LABEL
                 async with cloud_sem:
                     result = await classifier.classify(metadata, transcript, sender_type, sender_raw)
 

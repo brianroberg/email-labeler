@@ -46,8 +46,8 @@ class Route:
     min_threads: int = 2
 
 
-POLL, FETCH, SENDER, SERVICE_LABEL, PERSON_LABEL, GRADING, SINK, LABEL_WRITE = (
-    "poll", "fetch", "sender", "service_label", "person_label", "grading", "sink", "label_write",
+POLL, FETCH, CLOUD, PERSON_LABEL, GRADING, SINK, LABEL_WRITE = (
+    "poll", "fetch", "cloud", "person_label", "grading", "sink", "label_write",
 )
 
 ROUTES: dict[str, Route] = {
@@ -55,8 +55,9 @@ ROUTES: dict[str, Route] = {
     # newsletter. Newsletters are few: waiting for a second could take days.
     POLL: Route("Reading the inbox through the api-proxy", min_threads=1),
     FETCH: Route("Fetching mail threads through the api-proxy"),
-    SENDER: Route("Email triage: the cloud model's sender check", EMAIL),
-    SERVICE_LABEL: Route("Email triage: the cloud model's labeling of service mail", EMAIL),
+    # One provider, so one fault: a thread is through when its last cloud request
+    # is answered (the sender check for personal mail, the labeling for service mail).
+    CLOUD: Route("Email triage: the cloud model (sender check, labeling of service mail)", EMAIL),
     PERSON_LABEL: Route("Email triage: the local model's labeling of personal mail", EMAIL),
     GRADING: Route("Newsletter grading: the model's answers", NEWSLETTER, min_threads=1),
     SINK: Route("Newsletter grading: writing the assessments file", NEWSLETTER, min_threads=1),

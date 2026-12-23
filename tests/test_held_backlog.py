@@ -6,6 +6,7 @@ daemon labels it. Everything here is synthetic.
 """
 
 import copy
+import itertools
 import json
 import logging
 from pathlib import Path
@@ -222,7 +223,7 @@ class _AnyLabel(dict):
 
 
 HELD = "email-labeler: mail is being held"
-CLEARED = "email-labeler: held mail is moving again"
+CLEARED = "email-labeler: the failure has cleared"
 
 
 @pytest.fixture
@@ -330,6 +331,28 @@ class TestWhatCountsAsEvidence:
         await world.run(5 * HOUR)
         assert world.waiting == {"newsletter"}
         assert world.pushes == []
+
+    async def test_a_provider_that_answers_one_request_in_fifty_is_announced(self, world):
+        requests = itertools.count(1)
+        world.arrivals = lambda t: ["service"]
+        world.cloud = lambda t, prompt: (
+            _healthy_cloud(t, prompt) if next(requests) % 50 == 0 else _status(503, {"error": "x"})
+        )
+        await world.run(DAY)
+        assert len(world.inbox) > 100
+        assert world.titles == [HELD]
+
+    async def test_a_fault_that_moves_from_the_sender_check_to_labeling_is_one_fault(self, world):
+        """Same provider, no mail labeled in between: nothing has cleared."""
+        world.arrivals = lambda t: ["service"] if t % HOUR == 0 else []
+        world.cloud = lambda t, prompt: (
+            _healthy_cloud(t, prompt)
+            if t > 5 * HOUR and "Classify the sender" in prompt
+            else _status(503, {"error": "x"})
+        )
+        await world.run(12 * HOUR)
+        assert world.labeled == []
+        assert world.titles == [HELD]
 
 
 class TestTheSleepingLaptop:
@@ -551,7 +574,7 @@ class TestRestarts:
         world.cloud = lambda t, prompt: _status(404, {"error": "SECRET-BODY"})
         await world.run(4 * HOUR)
         text = (world.tmp_path / "notify-state.json").read_text()
-        assert json.loads(text)["holds"]["sender"]["announced_from"] is not None
+        assert json.loads(text)["holds"]["cloud"]["announced_from"] is not None
         assert "SECRET" not in text
         assert "@" not in text
 

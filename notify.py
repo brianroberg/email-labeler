@@ -132,7 +132,7 @@ def held_message(route: str, causes: list[str], threads: int, seconds: float) ->
 def cleared_message(route: str, seconds: float) -> tuple[str, str]:
     """(title, body) for the push that says an announced hold is over."""
     return (
-        "email-labeler: held mail is moving again",
+        "email-labeler: the failure has cleared",
         f"{route} works again after {format_downtime(seconds)} of failures.",
     )
 
