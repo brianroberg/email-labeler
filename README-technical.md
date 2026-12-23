@@ -515,7 +515,7 @@ the remedy instead of funds: put a new key in the container's environment and
 recreate the container. `docker compose restart` keeps the old environment. A
 403 for another reason (a model that is not enabled, a content refusal) does not
 halt; it is a failure like any other 4xx. Neither does a refusal from the local
-model's address (`MLX_URL`): its mail waits, and the held-mail push reports it.
+model's address (`MLX_URL`): its mail waits, and the held-mail push reports it once two threads wait.
 
 ### Held mail (running but not sorting)
 
@@ -523,8 +523,10 @@ A shared cause (decision D5) keeps the backlog and strikes nobody. When it has
 failed the same step of the pipeline for `held_backlog_push_seconds`
 (config.toml `[daemon]`), the daemon logs one ERROR and, with notifications
 configured, pushes once: which step, since how long, what kind of error, how
-many threads failed in the latest cycle. One more push follows when a cycle gets
-mail through that step with nothing failing there; it is sent once, not retried.
+many threads failed in the latest cycle. One more push follows when mail gets
+through that step again and no thread of the hold still fails there; it is sent
+once, not retried. A thread that stays stuck therefore keeps the hold open, and a
+later outage of that step gets no push of its own until the thread moves.
 The steps are `ROUTES` in `backlog.py`: the poll (the label check at startup
 included), fetching threads, the cloud model (sender check and labeling of
 service mail), labeling personal mail, newsletter grading, the assessments file,

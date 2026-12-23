@@ -1621,7 +1621,7 @@ async def process_single_thread(
         # A refused key at the LOCAL address stays out of the halt (D24): VIP mail
         # makes no cloud call that would restart the count, and a halt would stop
         # the service mail the cloud still sorts until the laptop answers a probe.
-        # The held-backlog clock of the person label reports it.
+        # The held-backlog clock of the person label reports it once two wait.
         local_refusal = isinstance(exc, LLMAuthError) and exc.tier == "local"
         if halts is not None and not local_refusal:
             probe_client = (
