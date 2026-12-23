@@ -128,10 +128,11 @@ _BALANCE_SIGNATURE = re.compile(
 # a push) is worse than letting a rare 429-signaled
 # out-of-funds be retried as provider unavailability (decision D19) — it
 # defers threads each cycle and never strikes (D5). Its visibility is the
-# per-thread WARNING and the cycle summary, not an ERROR: an account-wide 429
-# fails every thread, and neither loud path covers that (the shared-cause line
-# is emitted over candidate failures only, and the masquerade escalation wants
-# exactly one affected thread while siblings succeed).
+# per-thread WARNING and the cycle summary, and the held-mail push once it has
+# lasted for hours (D24): neither of D5's loud paths covers a 429 that fails
+# every thread (the shared-cause line is emitted over candidate failures only,
+# and the masquerade escalation wants exactly one affected thread while siblings
+# succeed).
 _BALANCE_SIGNATURE_STATUSES = frozenset({400, 403})
 
 
@@ -436,8 +437,9 @@ class LLMClient:
                 # thread's blame, so never a strike candidate. The daemon defers
                 # and retries next cycle, never gives up. A fault that singles out
                 # ONE thread while siblings succeed gets loud through the
-                # masquerade escalation; a provider-wide one stays at the
-                # per-thread WARNING plus `Processed 0/N threads`.
+                # masquerade escalation; a provider-wide one shows as the
+                # per-thread WARNING plus `Processed 0/N threads`, and as the
+                # held-mail push once it has lasted for hours (D24).
                 raise LLMUnavailableError(
                     f"LLM endpoint unavailable — status {response.status_code} "
                     f"[{self._provider()}]: {resp_body}",

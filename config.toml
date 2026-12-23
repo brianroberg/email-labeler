@@ -68,7 +68,7 @@ balance_halt_strikes = 3
 halt_probe_interval_seconds = 3600
 # How long a shared cause may hold mail back before the daemon says so in a push,
 # whatever the error is (decision D24, issue #94). Counted per step that mail has
-# to get through (the sender check, the label write, ...), over cycles in which
+# to get through (the cloud model, the label write, ...), over cycles in which
 # that step failed. Three hours is longer than a provider's usual bad hour, so an
 # outage that mends itself stays quiet, and short enough that a fault in the
 # morning is known the same working day. A local model that cannot be reached

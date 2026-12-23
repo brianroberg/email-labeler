@@ -567,6 +567,17 @@ class TestOtherSharedCauses:
         assert "Newsletter grading" in world.pushes[0][1]
         assert world.waiting == {"newsletter"}
 
+    @pytest.mark.parametrize("status, titles", [(429, []), (503, []), (404, [HELD])])
+    async def test_what_the_local_address_answers_decides_whether_it_counts(
+        self, world, status, titles
+    ):
+        """429 and 5xx are what a gateway in front of a sleeping laptop says."""
+        world.add("person")
+        world.add("person")
+        world.local = lambda t, prompt: _status(status, {"error": "x"})
+        await world.run(8 * HOUR)
+        assert world.titles == titles
+
     async def test_a_refusal_from_the_local_address_does_not_stop_service_mail(self, world):
         """VIP mail makes no cloud call, so nothing would restart the halt count."""
         world.add("vip")

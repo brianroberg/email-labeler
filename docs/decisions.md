@@ -88,7 +88,8 @@ did:
   (Wave 2 T8, `957ba96`). **This deliberately reverses issue #26.**
   proxy_client's transient-error docstrings are now true; llm_client raises
   LLMUnavailableError for an exhausted 429 or any 5xx (other non-200s stay
-  RuntimeError — request-specific strike candidates). A 429-signaled
+  RuntimeError — request-specific strike candidates; D19 and D24 take the
+  account faults out of these). A 429-signaled
   out-of-funds is likewise retried as unavailability, never a halt (D19) and
   never give-up.
 - Correlation is the attribution mechanism — implemented (Wave 2 T8,
@@ -133,7 +134,8 @@ did:
 - The halt is per-function — implemented (Wave 2 T9, `da368e6`).
   `FunctionHalts` holds one first-tripper-wins `DaemonHalt` slot per function;
   the newsletter branch traps
-  `LLMBalanceError` at its `classify_newsletter` call site (the error carries no
+  `LLMBalanceError` (since D24 its parent, `LLMAccountError`) at its
+  `classify_newsletter` call site (the error carries no
   function provenance, and the newsletter client is also `tier="cloud"`, so the
   *call site* is what tells the functions apart) while the outer arm serves the
   email pipeline. A thread whose own function is halted defers below routing —
@@ -496,26 +498,42 @@ Nothing told the operator for six days.
    recreate the container. A 403 is read narrowly, from the body's code fields and the start of the
    provider's own message, because a 403 also answers a model that is not enabled or a refused content,
    and an error body can quote the mail. A refusal in other words is not recognised as one and falls to
-   item 2. Consequence, accepted: a halted email function also stops VIP mail, which would have gone
+   item 2. A refusal from the LOCAL model's address does not halt: VIP mail makes no cloud call that
+   would restart the count, so the halt would stop service mail the cloud still sorts; the person-label
+   clock of item 2 reports it instead. Consequence, accepted: a halted email function also stops VIP mail, which would have gone
    through on the local model; an empty account already did the same.
 2. **A shared cause that holds mail for `held_backlog_push_seconds` is pushed once, and once more when
    it clears** (config.toml `[daemon]`, which holds the number and its rationale), whatever the error.
    The time is counted per step mail has to get through (`backlog.py`, `ROUTES`), over cycles in which
-   that step failed. Mail that got through the same step stops the count for every thread not failing in
-   that cycle; mail that went another way, a page that moved on or an empty inbox does not. One thread
+   that step failed. A thread that gets through the step leaves the count, and a cycle in which some got
+   through and none failed ends it; so a provider that answers one request in a hundred is still
+   reported. Mail that went another way, a page that moved on or an empty inbox ends nothing. The cloud
+   model is one step (sender check and service labeling), because one provider serves both. The label
+   check at startup, which waits for the api-proxy, counts as a failing poll. One thread
    failing alone beside answered ones stays the masquerade's business (D5), and a lone failing thread is
    not called shared until a second joins it, except where one failure holds everything (the poll, the
-   assessments file) or where mail is too rare to wait for a second (newsletter grading).
+   assessments file) or where mail is too rare to wait for a second (newsletter grading). There, one newsletter that stays stuck
+   while others are graded keeps an announced hold open, without a new push. The clear is sent once and
+   not retried; a halt of the function takes the hold's place, and its resume push the clear's.
+   Not covered: failures D5 blames on the thread. When every request gets a 4xx or an unusable answer
+   and mail arrives one thread at a time, D5's singleton edge strikes each thread and sets it aside
+   under `agent/attempted`, and no clock runs. Threads failing together are held, and reported.
 3. **An unreachable or timed-out local model does not count.** It cannot be told apart from the laptop
    being asleep, so the quieter reading is taken. The cost: a local model server that is down while the
-   laptop is awake pushes nothing. A local model that answers with an error is awake, and counts.
+   laptop is awake pushes nothing. A 429 or 5xx from its address is read the same way, since that is what
+   a gateway in front of a sleeping machine says; any other answer (a 404 for a model that is not
+   loaded, an unusable reply) counts.
 4. **The report changes no outcome.** The clocks read the cycle's result after the fact; strikes, labels
    and the backlog are D5's alone. One difference in D5's own bookkeeping comes from item 1: a 401 was a
-   strike candidate and is now an account fault, which does not strike.
+   strike candidate and is now an account fault, which does not strike. Like an empty account's, such a
+   thread also leaves D5's correlation denominator, so a single thread of the OTHER function that fails
+   by itself during the refusal is judged as if the function were alone: it is struck and can be set
+   aside, where the 401s used to shield it.
 5. **State outlives a restart, not a recreation.** What was announced and how long mail has been held
    are kept in `notify_state_file`, in the container's /tmp. A container restarting in a loop therefore
    does not repeat a push, and a restart during a fault does not start the count again; time the daemon
-   was down counts up to `backlog.MAX_GAP_SECONDS`, a longer gap not at all. A recreated container
+   was idle or down counts up to `backlog.MAX_GAP_SECONDS`, a longer gap not at all; a poll cycle counts
+   in full, however long. An announced halt is forgotten when the tier that caused it answers. A recreated container
    starts afresh, so a new key that is refused as well is announced. Thread ids are in the file; no mail
    content is.
 
