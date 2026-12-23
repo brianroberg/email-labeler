@@ -42,8 +42,9 @@ write_parallel = 4
 # daemon starts shouting about it (that thread is retried forever, never
 # abandoned). Override: MAX_FAILURES.
 max_failures = 5
-# How many CONSECUTIVE out-of-funds responses (LLMBalanceError: HTTP 402, or a
-# 400/403 with a balance signature) a function absorbs before its halt trips
+# How many CONSECUTIVE responses that refuse the account (LLMBalanceError: HTTP
+# 402, or a 400/403 with a balance signature; LLMAuthError: a 401, or a 403 that
+# says the API key was refused, decision D24) a function absorbs before its halt trips
 # (decision D22, issue #73). One was too few: on 2026-08-25 the provider answered
 # a single false 403 while the account had funds, and the resulting halt cost
 # fourteen days. Three consecutive faults with no success in between is the
@@ -57,7 +58,7 @@ balance_halt_strikes = 3
 # How often a HALTED function re-probes its LLM provider (one chat completion
 # with the client's own request shape and a fixed prompt, no email content) and
 # resumes on its own if the provider answers (decision D22, issue #73). A halt
-# trips after balance_halt_strikes consecutive out-of-funds responses (above);
+# trips after balance_halt_strikes consecutive such responses (above);
 # on 2026-08-25 a single provider-side false 403 halted the daemon for fourteen
 # days because a restart was the only reset. Hourly is the balance: cheap enough
 # to run indefinitely against an account that really is empty (24 small requests

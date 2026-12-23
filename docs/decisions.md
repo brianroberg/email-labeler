@@ -355,7 +355,8 @@ function whose provider reported it — per-function under D5, implemented in
 Wave 2 T9 (was daemon-wide). The halt was restart-only when this was decided;
 since D22 it self-heals, which bounds the cost of a wrong halt to about an
 hour plus a push — still worse than retrying a rate limit, so the 429
-exclusion stands.
+exclusion stands. D24 adds a refused key (401, or a 403 that says so) to what
+halts.
 
 ## D20 — Content-less grading is a failure, not an outcome (issue #30, 2026-07-08)
 
@@ -389,7 +390,8 @@ accuracy number.
 
 ## D22 — Halts self-heal by re-probe; notification on halt and resume (issue #73, 2026-09-09)
 
-**Status:** implemented (PR for issue #73).
+**Status:** implemented (PR for issue #73); extended to a refused API key, and
+to a restart of the container, by D24.
 
 Supersedes the "restart is the only reset" corollary of D5 (its text is kept
 there as the record). Background: on 2026-08-25 the cloud provider answered a
@@ -476,3 +478,47 @@ read as a cost rule (a wrong theme label costs more than a missed one).
 Forecloses: prompt edits that introduce a rule the rubric does not state; relabeling golden stories to
 match model output; ranking prompts or models on tier accuracy alone; treating the newsletter-level
 label as a grade of the newsletter.
+
+## D24 — A refused key halts like an empty account; a shared cause that lasts is pushed (issue #94, 2026-12-23)
+
+**Status:** implemented (PR for issue #94). Extends D19 and D22, whose text on balance faults now
+covers both kinds of account fault.
+
+Background: from 2026-12-16 to 2026-12-22 the cloud provider answered every sender check with a 401
+for a revoked key. D5 did its work (no strikes, backlog kept), but the halt and its push fired only for
+an empty account, and VIP mail and newsletters kept going through, so no cycle looked like an outage.
+Nothing told the operator for six days.
+
+1. **A refused key is an account fault.** A 401, or a 403 whose body says the key was refused, raises
+   `LLMAuthError` and goes through D22's machinery unchanged: the same per-function slot, the same
+   `balance_halt_strikes` count (faults of both kinds count together), the same re-probe, one push. The
+   push names the function and the provider, and the remedy: replace the key in the environment and
+   recreate the container. A 403 is read narrowly, from the body's code fields and the start of the
+   provider's own message, because a 403 also answers a model that is not enabled or a refused content,
+   and an error body can quote the mail. A refusal in other words is not recognised as one and falls to
+   item 2. Consequence, accepted: a halted email function also stops VIP mail, which would have gone
+   through on the local model; an empty account already did the same.
+2. **A shared cause that holds mail for `held_backlog_push_seconds` is pushed once, and once more when
+   it clears** (config.toml `[daemon]`, which holds the number and its rationale), whatever the error.
+   The time is counted per step mail has to get through (`backlog.py`, `ROUTES`), over cycles in which
+   that step failed. Mail that got through the same step stops the count for every thread not failing in
+   that cycle; mail that went another way, a page that moved on or an empty inbox does not. One thread
+   failing alone beside answered ones stays the masquerade's business (D5), and a lone failing thread is
+   not called shared until a second joins it, except where one failure holds everything (the poll, the
+   assessments file) or where mail is too rare to wait for a second (newsletter grading).
+3. **An unreachable or timed-out local model does not count.** It cannot be told apart from the laptop
+   being asleep, so the quieter reading is taken. The cost: a local model server that is down while the
+   laptop is awake pushes nothing. A local model that answers with an error is awake, and counts.
+4. **The report changes no outcome.** The clocks read the cycle's result after the fact; strikes, labels
+   and the backlog are D5's alone. One difference in D5's own bookkeeping comes from item 1: a 401 was a
+   strike candidate and is now an account fault, which does not strike.
+5. **State outlives a restart, not a recreation.** What was announced and how long mail has been held
+   are kept in `notify_state_file`, in the container's /tmp. A container restarting in a loop therefore
+   does not repeat a push, and a restart during a fault does not start the count again; time the daemon
+   was down counts up to `backlog.MAX_GAP_SECONDS`, a longer gap not at all. A recreated container
+   starts afresh, so a new key that is refused as well is announced. Thread ids are in the file; no mail
+   content is.
+
+Forecloses: matching key phrases anywhere in a 403 body; reading a success on another route as recovery;
+pushing for an offline laptop; a push per restart; error text in a push (the type's name is mapped to
+words in `notify.py`).

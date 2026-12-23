@@ -8,6 +8,7 @@ daemon labels it. Everything here is synthetic.
 import copy
 import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -498,6 +499,11 @@ class TestConfig:
         config = load_config()["daemon"]
         assert config["held_backlog_push_seconds"] == 3 * HOUR
         assert config["notify_state_file"].startswith("/tmp/")
+
+    def test_every_daemon_key_is_in_the_operator_reference(self):
+        reference = (Path(daemon.__file__).parent / "README-technical.md").read_text()
+        section = reference.split("### Daemon settings")[1].split("\n### ")[0]
+        assert [k for k in load_config()["daemon"] if f"`{k}`" not in section] == []
 
     @pytest.mark.parametrize("bad", ["10800", 0, 1.5])
     async def test_a_bad_threshold_stops_the_daemon_at_startup(self, world, bad, caplog):

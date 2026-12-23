@@ -1,4 +1,5 @@
-"""Push notifications for daemon halts and resumes, via ntfy (decision D22, issue #73).
+"""Push notifications via ntfy: halts and resumes (decision D22, issue #73), and mail
+held back by a shared cause (decision D24, issue #94).
 
 A halt is exactly the condition the operator needs to hear about before next
 sitting down — the 2026-08-25 halt went unnoticed for fourteen days because the
@@ -11,7 +12,8 @@ Contract: ``send`` never raises. A notification failure is logged and the
 daemon carries on — the push is a courtesy on top of the halt, never a reason
 to fail it. Message bodies are composed here from the function name, the
 provider host, tier and model, the HTTP status, the matched balance signature (the
-short recognised phrase, e.g. ``NOT_ENOUGH_BALANCE``) and times. The daemon
+short recognised phrase, e.g. ``NOT_ENOUGH_BALANCE``), the failing step, words for
+the type of its errors, and times. The daemon
 adds no email content and no credentials; the provider's response body is not
 forwarded (it stays in the daemon log), since a 400 can echo the request it
 rejected (review of PR #81).
