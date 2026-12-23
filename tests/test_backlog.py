@@ -254,6 +254,12 @@ class TestMessages:
         assert "Synthetic" not in body
         assert "900001" not in body
 
+    def test_the_held_message_promises_no_second_message(self):
+        """The clear is sent once, and not at all when the container is recreated
+        or the function halts in between."""
+        _title, body = held_message("x", ["RuntimeError"], 2, THRESHOLD)
+        assert "follows" not in body
+
     def test_cleared_message(self):
         title, body = cleared_message(backlog.ROUTES["cloud"].label, THRESHOLD)
         assert title == "email-labeler: the failure has cleared"

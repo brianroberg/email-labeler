@@ -125,7 +125,7 @@ def held_message(route: str, causes: list[str], threads: int, seconds: float) ->
         f"Cause as the daemon sees it: {reasons or 'unknown'}.",
         f"Failing in the latest cycle: {threads}.",
         "The mail stays in the inbox and is retried every cycle. The daemon's log has "
-        "the details. One more message follows when this clears.",
+        "the details.",
     ])
 
 
