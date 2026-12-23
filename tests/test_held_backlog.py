@@ -18,6 +18,7 @@ import httpx
 import pytest
 
 import daemon
+import newsletter
 from daemon import load_config
 from labeler import LabelManager
 from proxy_client import (
@@ -78,6 +79,7 @@ class World:
         self.start = self.clock.now
         self.inbox: dict[str, dict] = {}
         self.labeled: list[str] = []
+        self.set_aside: list[str] = []
         self.pushes: list[tuple[str, str]] = []
         self.ntfy_up = True
         self.cloud = _healthy_cloud
@@ -85,6 +87,8 @@ class World:
         self.grader = lambda t, prompt: _answer("NO_STORIES")
         self.poll = lambda t: None
         self.verify = None  # the startup label check; None: fails as the poll does
+        self.fetch = lambda t: None
+        self.sink = lambda t: None
         self.write = lambda t: None
         self.arrivals = lambda t: []
         self.page = 10
@@ -99,7 +103,7 @@ class World:
         to = RECIPIENT if kind.startswith("newsletter") else "me@example.com"
         self.inbox[tid] = {"id": tid, "messages": [{
             "id": f"m-{tid}", "threadId": tid, "internalDate": str(self._n), "snippet": kind,
-            "labelIds": ["INBOX"],
+            "labelIds": ["INBOX", f"id:agent/{kind.partition(' labeled ')[2]}"],
             "payload": {"headers": [
                 {"name": "From", "value": sender}, {"name": "To", "value": to},
                 {"name": "Subject", "value": f"SECRET-SUBJECT {kind}"},
@@ -156,10 +160,15 @@ class World:
             return {"messages": [{"id": f"m-{t}", "threadId": t} for t in newest]}
 
         async def get_thread(tid):
+            fault = self.fetch(self._elapsed())
+            if fault:
+                raise fault
             return copy.deepcopy(self.inbox[tid])
 
         async def modify_message(message_id, **kwargs):
-            assert "id:agent/attempted" not in kwargs["add_label_ids"], "mail was set aside"
+            if "id:agent/attempted" in kwargs["add_label_ids"]:
+                # Recorded, not raised: the daemon swallows a failing marker write.
+                self.set_aside.append(message_id)
             fault = self.write(self._elapsed())
             if fault:
                 raise fault
@@ -168,6 +177,14 @@ class World:
             if thread:
                 self.labeled.append(thread["messages"][0]["snippet"])
             return {}
+
+        def write_assessment(*args, **kwargs):
+            fault = self.sink(self._elapsed())
+            if fault:
+                raise fault
+            return newsletter.write_assessment(*args, **kwargs)
+
+        mp.setattr(daemon, "write_assessment", write_assessment)
 
         proxy.list_messages = AsyncMock(side_effect=list_messages)
         proxy.get_thread = AsyncMock(side_effect=get_thread)
@@ -223,6 +240,9 @@ class _AnyLabel(dict):
     def __missing__(self, key):
         return f"id:{key}"
 
+    def __contains__(self, key):
+        return True
+
 
 HELD = "email-labeler: mail is being held"
 CLEARED = "email-labeler: the failure has cleared"
@@ -230,7 +250,10 @@ CLEARED = "email-labeler: the failure has cleared"
 
 @pytest.fixture
 def world(monkeypatch, tmp_path):
-    return World(monkeypatch, tmp_path)
+    """Every test of this file also asserts that no mail was set aside."""
+    world = World(monkeypatch, tmp_path)
+    yield world
+    assert world.set_aside == []
 
 
 def week_of_mail(t):
@@ -342,6 +365,59 @@ class TestWhatCountsAsEvidence:
         )
         await world.run(DAY)
         assert len(world.inbox) > 100
+        assert world.titles == [HELD]
+
+    @pytest.mark.parametrize("kind, surface, fault", [
+        ("service", "fetch", ProxyUnavailableError("down")),
+        ("service", "cloud", _status(503, {"error": "x"})),
+        ("service", "cloud", TimeoutError()),
+        ("person", "cloud", _status(503, {"error": "x"})),
+        ("person", "local", _status(404, {"error": "x"})),
+        ("newsletter", "grader", _status(503, {"error": "x"})),
+        ("newsletter", "sink", OSError("read-only")),
+        ("service", "write", ProxyUnavailableError("down")),
+        ("person", "write", ProxyUnavailableError("down")),
+        ("service labeled fyi", "write", ProxyUnavailableError("down")),
+        ("service labeled needs-response", "write", ProxyUnavailableError("down")),
+        ("newsletter", "write", ProxyUnavailableError("down")),
+    ], ids=lambda value: value if isinstance(value, str) else type(value).__name__)
+    async def test_each_step_is_announced_and_cleared(self, world, kind, surface, fault):
+        """Two threads wait from the start; the fault ends while two more, which
+        never saw it, arrive: one push each way, whatever step it stopped."""
+        world.add(kind)
+        world.add(kind)
+        healthy = getattr(world, surface)
+
+        def failing(t, *prompt):
+            if t >= 4 * HOUR:
+                return healthy(t, *prompt)
+            if isinstance(fault, Exception) and prompt:
+                raise fault
+            return fault
+
+        setattr(world, surface, failing)
+        await world.run(6 * HOUR)
+        assert world.titles == [HELD, CLEARED]
+        assert world.inbox == {}
+
+    async def test_one_stuck_newsletter_among_siblings_graded_every_cycle_is_its_own_problem(
+        self, world
+    ):
+        world.add("newsletter")
+        world.arrivals = lambda t: ["newsletter-ok"]
+        world.grader = lambda t, prompt: (
+            _answer("NO_STORIES") if "newsletter-ok" in prompt else _status(503, {"error": "x"})
+        )
+        await world.run(8 * HOUR)
+        assert world.titles == []
+        assert world.waiting == {"newsletter"}
+
+    async def test_the_hours_come_from_the_config(self, world):
+        world.overrides = {"held_backlog_push_seconds": HOUR}
+        world.add("service")
+        world.add("service")
+        world.cloud = lambda t, prompt: _status(503, {"error": "x"})
+        await world.run(HOUR + 3 * STEP)
         assert world.titles == [HELD]
 
     async def test_one_stuck_newsletter_beside_graded_ones_is_announced_once(self, world):

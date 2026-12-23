@@ -3003,6 +3003,25 @@ class TestRefusedKeyHalt:
             cloud_sem, local_sem, tracker, halts=halts,
         )
 
+    def test_only_the_same_fault_was_announced_before_a_restart(self):
+        """An empty balance found after a restart is news even when a refused key
+        was announced before it; so is the same fault once the halt has ended."""
+        balance = LLMBalanceError(
+            "empty", tier="cloud", model="m", status_code=402, detail="", signature="x",
+        )
+        halt = daemon.DaemonHalt()
+        halt.announced_before = "LLMAuthError/cloud"
+        halt.trip("x", fault=balance)
+        assert halt.notified is False
+
+        halt = daemon.DaemonHalt()
+        halt.announced_before = "LLMAuthError/cloud"
+        halt.trip("x", fault=self._refused())
+        assert halt.notified is True
+        halt.clear()
+        halt.trip("x", fault=self._refused())
+        assert halt.notified is False
+
     async def test_the_shipped_count_of_refusals_halts_email_triage_only(
         self, mock_proxy, mock_classifier, mock_label_manager, cloud_sem, local_sem,
         mock_thread_response,
