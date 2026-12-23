@@ -1618,7 +1618,12 @@ async def process_single_thread(
         # streak is preferred (DaemonHalt.record_account_error).
         log.error("Thread %s deferred — %s", thread_id, exc)
         evidence.hold(route, thread_id, exc)
-        if halts is not None:
+        # A refused key at the LOCAL address stays out of the halt (D24): VIP mail
+        # makes no cloud call that would restart the count, and a halt would stop
+        # the service mail the cloud still sorts until the laptop answers a probe.
+        # The held-backlog clock of the person label reports it.
+        local_refusal = isinstance(exc, LLMAuthError) and exc.tier == "local"
+        if halts is not None and not local_refusal:
             probe_client = (
                 classifier.local_llm if exc.tier == "local" else classifier.cloud_llm
             )

@@ -440,14 +440,25 @@ class TestOtherSharedCauses:
         assert "Newsletter grading" in world.pushes[0][1]
         assert world.waiting == {"newsletter"}
 
+    async def test_a_refusal_from_the_local_address_does_not_stop_service_mail(self, world):
+        """VIP mail makes no cloud call, so nothing would restart the halt count."""
+        world.add("vip")
+        world.add("vip")
+        world.local = lambda t, prompt: _status(401, AUTH_BODY)
+        world.arrivals = lambda t: ["service"] if t >= HOUR else []
+        await world.run(5 * HOUR)
+        assert world.waiting == {"vip"}
+        assert world.labeled.count("service") >= 20
+        assert world.titles == [HELD]
+        assert "local model" in world.pushes[0][1]
+
     async def test_a_refused_local_key_behind_a_working_cloud_is_announced(self, world):
-        """Each sender check the cloud answers restarts the halt count (D22), so a
-        refused local key may not reach a halt; the held-backlog clock still runs."""
+        """A local refusal does not halt; the held-backlog clock reports it."""
         world.add("person")
         world.add("person")
         world.local = lambda t, prompt: _status(401, AUTH_BODY)
         await world.run(4 * HOUR)
-        assert len(world.pushes) == 1
+        assert world.titles == [HELD]
         assert world.labeled == []
 
 
