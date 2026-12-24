@@ -7,7 +7,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 import newsletter
-from llm_client import LLMAuthError, LLMBalanceError, LLMContentError, LLMUnavailableError
+from llm_client import (
+    LLMAuthError,
+    LLMBalanceError,
+    LLMClient,
+    LLMContentError,
+    LLMUnavailableError,
+)
 from newsletter import (
     NewsletterClassifier,
     NewsletterTier,
@@ -301,6 +307,78 @@ class TestClassifyThemeLine:
                 assert kind == "theme", f"{line!r} stored but kind={kind}"
             if kind in self.FLAGGED:
                 assert stored == {}, f"{line!r} flagged but parse stored {stored}"
+
+
+ANSWER = "SIMPLE: OK\nCONCRETE: OK\nPERSONAL: GOOD\nDYNAMIC: POOR"
+ANSWER_SCORES = {"simple": 2, "concrete": 2, "personal": 3, "dynamic": 1}
+THEME_ANSWER = (
+    "SCRIPTURE: PRESENT\nCHRISTLIKENESS: ABSENT\nCHURCH: ABSENT\n"
+    "VOCATION_FAMILY: ABSENT\nDISCIPLE_MAKING: PRESENT"
+)
+THEME_ANSWER_GRADES = {"scripture": "present", "disciple_making": "present"}
+
+
+class TestGradesComeFromAnswerLines:
+    """Issue #91: a grade the model only mentions is not the grade it gives.
+
+    The replies go through the think-stripping production applies first."""
+
+    @pytest.mark.parametrize("reply", [
+        "<think>My first instinct was SIMPLE: GOOD but no.</think>\n" + ANSWER,
+        "My first instinct was SIMPLE: GOOD but there is a tangent.\n\n" + ANSWER,
+        "<think>My first instinct was SIMPLE: GOOD but there is a tangent.\n\n" + ANSWER,
+        "SIMPLE: Good focus, though there is a tangent.\n\n" + ANSWER,
+        ANSWER + "\nI was torn on SIMPLE: GOOD but graded down.",
+    ], ids=["closed-think", "no-tags", "unclosed-think", "reasoning-line", "remark-after"])
+    def test_quality(self, reply):
+        assert parse_quality_scores(LLMClient._strip_thinking(reply)) == ANSWER_SCORES
+
+    def test_a_sentence_naming_all_four_grades_is_not_an_answer(self):
+        assert parse_quality_scores(
+            "I would say SIMPLE: GOOD and CONCRETE: GOOD, also PERSONAL: OK "
+            "while DYNAMIC: POOR overall."
+        ) is None
+
+    @pytest.mark.parametrize("reply", [
+        THEME_ANSWER + "\nI was torn on DISCIPLE_MAKING: EMPHASIZED but graded down.",
+        "At first CHURCH: EMPHASIZED was tempting.\n" + THEME_ANSWER,
+        "CHURCH: EMPHASIZED\nOn reflection that is only a passing mention.\n" + THEME_ANSWER,
+        "DISCIPLE_MAKING: Emphasized, or so it seems.\n" + THEME_ANSWER,
+    ], ids=["remark-after", "mention-before", "absent-clears", "reasoning-line"])
+    def test_themes(self, reply):
+        assert parse_themes(LLMClient._strip_thinking(reply)) == THEME_ANSWER_GRADES
+
+    @pytest.mark.parametrize("shape", [
+        "{0}: {1}", "- {0}: {1}", "* {0}: {1}", "1. {0}: {1}", "2) {0}: {1}", "> {0}: {1}",
+        "**{0}: {1}**", "**{0}**: {1}", "**{0}:** {1}", "{0}: **{1}**", "- **{0}:** {1}",
+        "1. **{0}**: {1} - because", "### {0}: {1}", "`{0}: {1}`", "__{0}__: {1}",
+    ])
+    def test_an_answer_line_may_carry_a_list_marker_or_emphasis(self, shape):
+        quality = [("SIMPLE", "OK"), ("CONCRETE", "OK"), ("PERSONAL", "GOOD"), ("DYNAMIC", "POOR")]
+        reply = "\n".join(shape.format(*pair) for pair in quality)
+        assert parse_quality_scores(reply) == ANSWER_SCORES
+        themes = [("VOCATION_FAMILY", "EMPHASIZED"), ("CHURCH", "ABSENT")]
+        reply = "\n".join(shape.format(*pair) for pair in themes)
+        assert parse_themes(reply) == {"vocation_family": "emphasized"}
+
+    def test_an_answer_that_follows_a_stray_closing_tag_counts(self):
+        """A chat template that opens the reasoning itself leaves only the closing tag."""
+        assert parse_quality_scores(
+            "Torn on SIMPLE: GOOD, so the lower one.</think>" + ANSWER
+        ) == ANSWER_SCORES
+        assert parse_themes("CHURCH: EMPHASIZED?</think>" + THEME_ANSWER) == THEME_ANSWER_GRADES
+
+    def test_a_line_without_a_readable_grade_does_not_undo_the_answer(self):
+        assert parse_quality_scores(
+            ANSWER + "\nSIMPLE: the lower grade, because of the tangent."
+        ) == ANSWER_SCORES
+
+    @pytest.mark.parametrize("line", [
+        "I was torn on DISCIPLE_MAKING: EMPHASIZED but graded down.",
+        "DISCIPLE-MAKING: EMPHASIZED",
+    ])
+    def test_a_line_the_parser_skips_is_flagged_for_the_eval(self, line):
+        assert classify_theme_line(line) == ("anomalous", None, None)
 
 
 class TestComputeTier:

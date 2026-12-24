@@ -54,13 +54,26 @@ _SCORE_TOKENS = {"POOR": 1, "OK": 2, "GOOD": 3}
 # emphasized ever appear in a stored dict (see classify_theme_line / parse_themes).
 _THEME_GRADE_TOKENS = {"ABSENT": "absent", "PRESENT": "present", "EMPHASIZED": "emphasized"}
 
-# One-per-line theme matcher, single-sourced here so the production parser
-# (parse_themes) and the eval anomaly detectors share identical format knowledge
-# and cannot drift (Finding 2). Unanchored ``search`` tolerates leading list
-# markers/markdown (mirrors parse_quality_scores); ``([A-Za-z]+)`` captures ANY
-# grade word so a misspelled grade is still recognized as a line yet rejected as
-# a grade — surfacing it as a near-miss instead of being silently skipped.
-_THEME_LINE_RE = re.compile(r"([A-Za-z_]+)\s*:\s*([A-Za-z]+)")
+# An answer line of a grading reply: it BEGINS with the name, after an optional
+# list marker and markdown emphasis, so a grade mentioned inside a sentence is not
+# read as the grade given (issue #91). Both grade parsers and the eval anomaly
+# detectors use it, so their format knowledge cannot drift (Finding 2). The last
+# group captures ANY word, so a misspelled grade is still recognized as a line yet
+# rejected as a grade.
+_ANSWER_LINE_RE = re.compile(
+    r"[\s>#*+•`_-]*(?:\d+[.)][\s*`_]*)?"
+    r"([A-Za-z]+(?:_[A-Za-z]+)*)[\s*`_]*:[\s*`_]*([A-Za-z]+)"
+)
+
+# What is left of a think block whose opening tag is not in the reply. The answer
+# may follow it on the same line.
+_THINK_CLOSE_RE = re.compile(r"</<?think>>?")
+
+
+def _answer_line(line: str) -> tuple[str, str] | None:
+    """The ``(NAME, WORD)`` a line answers with, uppercased, or None."""
+    match = _ANSWER_LINE_RE.match(_THINK_CLOSE_RE.split(line)[-1])
+    return (match.group(1).upper(), match.group(2).upper()) if match else None
 
 
 def classify_theme_line(line: str) -> tuple[str, str | None, str | None]:
@@ -74,22 +87,24 @@ def classify_theme_line(line: str) -> tuple[str, str | None, str | None]:
     Kinds:
       - ``"blank"`` — whitespace-only line; ignore it.
       - ``"theme"`` — an in-taxonomy grading. ``name`` is the lowercased theme,
-        ``grade`` one of "absent"/"present"/"emphasized". parse_themes stores it
-        iff the grade is not "absent".
+        ``grade`` one of "absent"/"present"/"emphasized". Of several such lines
+        for one theme parse_themes takes the last, and stores it iff the grade is
+        not "absent".
       - ``"off_taxonomy"`` — a ``NAME: GRADE`` line with a valid grade token but an
         off-taxonomy ``name`` (returned UPPERCASE); parse_themes drops it.
-      - ``"anomalous"`` — a non-blank line that is not a recognizable grading (no
-        ``NAME: WORD`` pair, or a WORD that is not a grade token); parse_themes
+      - ``"anomalous"`` — a non-blank line that is not a recognizable grading (it
+        does not begin with a ``NAME: WORD`` pair, or the WORD is not a grade
+        token); parse_themes
         skips it. Off-taxonomy and anomalous lines are exactly the non-blank lines
         parse_themes does NOT accept — the diagnostics surface both (Finding 3).
     """
     if not line.strip():
         return "blank", None, None
-    match = _THEME_LINE_RE.search(line)
-    if not match:
+    answer = _answer_line(line)
+    if answer is None:
         return "anomalous", None, None
-    name = match.group(1).upper()
-    grade = _THEME_GRADE_TOKENS.get(match.group(2).upper())
+    name = answer[0]
+    grade = _THEME_GRADE_TOKENS.get(answer[1])
     if grade is None:
         return "anomalous", None, None
     if name in _VALID_THEMES:
@@ -163,19 +178,23 @@ def parse_quality_scores(raw: str) -> dict[str, int] | None:
     Each dimension is graded POOR/OK/GOOD (mapped to 1/2/3). Returns None if any
     dimension is missing or its value is not one of those tokens (a legacy digit
     or an unknown word is a parse failure, not a clamped score).
+
+    Only answer lines count (``_answer_line``), and the last one for a dimension
+    wins: the prompt asks for the reasoning first and the answer last (issue #91).
     """
-    if not raw.strip():
+    grades = dict(_quality_answers(raw))
+    if any(dim not in grades for dim in _DIMENSIONS):
         return None
+    return {dim: _SCORE_TOKENS[grades[dim]] for dim in _DIMENSIONS}
 
-    scores = {}
-    for dim in _DIMENSIONS:
-        pattern = rf"{dim.upper()}\s*:\s*(POOR|OK|GOOD)\b"
-        match = re.search(pattern, raw, flags=re.IGNORECASE)
-        if not match:
-            return None
-        scores[dim] = _SCORE_TOKENS[match.group(1).upper()]
 
-    return scores
+def _quality_answers(raw: str) -> list[tuple[str, str]]:
+    """Every readable quality answer line in order, as (dimension, grade token)."""
+    answers = [_answer_line(line) for line in raw.splitlines()]
+    return [
+        (a[0].lower(), a[1]) for a in answers
+        if a and a[0].lower() in _DIMENSIONS and a[1] in _SCORE_TOKENS
+    ]
 
 
 def parse_themes(raw: str) -> dict[str, str]:
@@ -184,20 +203,23 @@ def parse_themes(raw: str) -> dict[str, str]:
     Each recognized theme line is ``THEME: ABSENT|PRESENT|EMPHASIZED``. Returns a
     dict mapping lowercase theme name -> "present"/"emphasized"; Absent themes and
     unrecognized names are omitted. Returns an empty dict for a NONE response.
+    The last answer line for a theme wins, an ABSENT one included (issue #91).
     """
     stripped = raw.strip()
     if not stripped or stripped.upper() == "NONE":
         return {}
 
-    themes: dict[str, str] = {}
-    for line in stripped.splitlines():
-        kind, name, grade = classify_theme_line(line)
-        # Store only in-taxonomy present/emphasized gradings; absent is omitted,
-        # off-taxonomy/anomalous lines are dropped (surfaced by the eval detectors).
-        if kind == "theme" and grade != "absent":
-            themes[name] = grade
+    # Absent is omitted from the result, not from the reading: it overrules an
+    # earlier line for the same theme.
+    grades = dict(_theme_answers(stripped))
+    return {name: grade for name, grade in grades.items() if grade != "absent"}
 
-    return themes
+
+def _theme_answers(raw: str) -> list[tuple[str, str]]:
+    """Every in-taxonomy theme answer line in order, as (theme, grade). Off-taxonomy
+    and anomalous lines are dropped (surfaced by the eval detectors)."""
+    classified = [classify_theme_line(line) for line in raw.splitlines()]
+    return [(name, grade) for kind, name, grade in classified if kind == "theme"]
 
 
 def compute_tier(scores: dict[str, int]) -> NewsletterTier:
