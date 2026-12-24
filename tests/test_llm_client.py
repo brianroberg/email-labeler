@@ -9,6 +9,8 @@ from llm_client import (
     DEFAULT_AVAILABILITY_TIMEOUT,
     HALT_REPROBE_TIMEOUT,
     AvailabilityResult,
+    LLMAccountError,
+    LLMAuthError,
     LLMBalanceError,
     LLMClient,
     LLMContentError,
@@ -519,11 +521,103 @@ class TestBalanceError:
         assert "cloud" in msg
 
 
+# Shape of the Novita refused-key response seen from 2026-12-16 to 2026-12-22 (issue #94).
+NOVITA_AUTH_BODY = {
+    "code": 401,
+    "reason": "FAILED_TO_AUTH",
+    "message": "failed to authenticate API key",
+}
+
+
+class TestAuthError:
+    """A provider that refuses the API key raises LLMAuthError (issue #94, D24):
+    account-wide like an empty balance, so it feeds the same function halt.
+    A 401 counts on status alone; a 403 counts only when its body says the key
+    was refused, because a 403 can also mean a model that is not enabled, a
+    blocked region or a content refusal."""
+
+    async def test_401_raises_auth_error_with_provenance(self):
+        client = LLMClient(
+            base_url="https://user:pw@api.cloud.example.com/v1/chat/completions",
+            api_key="sk-test-key", model="test-cloud-model", tier="cloud",
+        )
+        with pytest.raises(LLMAuthError) as exc_info:
+            await _post_canned(client, _mock_response(401, NOVITA_AUTH_BODY))
+        exc = exc_info.value
+        assert isinstance(exc, LLMAccountError)
+        assert not isinstance(exc, LLMBalanceError)
+        assert (exc.tier, exc.model, exc.status_code) == ("cloud", "test-cloud-model", 401)
+        # The bare host: enough to say WHO refused the key, without a URL that
+        # could carry credentials.
+        assert exc.host == "api.cloud.example.com"
+
+    async def test_401_counts_whatever_the_body(self, cloud_client):
+        with pytest.raises(LLMAuthError):
+            await _post_canned(cloud_client, _mock_response(401, {"error": "no"}))
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"code": 403, "reason": "FAILED_TO_AUTH", "message": "failed to authenticate API key"},
+            {"error": {"code": "invalid_api_key", "message": "x"}},
+            {"type": "error", "error": {"type": "authentication_error", "message": "x"}},
+            {"error": "Invalid API key"},
+            {"error": {"message": "Incorrect API key provided."}},
+            {"message": "API key has been revoked"},
+        ],
+    )
+    async def test_403_that_refuses_the_key_raises_auth_error(self, cloud_client, body):
+        with pytest.raises(LLMAuthError) as exc_info:
+            await _post_canned(cloud_client, _mock_response(403, body))
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"error": "forbidden"},
+            {"error": {"type": "permission_error", "message": "model not enabled for this account"}},
+            {"error": {"code": "content_policy", "message": "The request was refused."}},
+            # The refused request echoed back: the phrases sit in the mail, not
+            # in what the provider says about the key.
+            {"error": {"code": "content_policy", "message": "refused"},
+             "input": "Subject: Invalid API key (invalid_api_key, FAILED_TO_AUTH)"},
+            {"error": "flagged content: 'Your invalid API key was revoked'"},
+            ["invalid_api_key"],
+            "Invalid API key",
+            None,
+        ],
+    )
+    async def test_403_for_any_other_reason_stays_a_bare_runtime_error(self, cloud_client, body):
+        with pytest.raises(RuntimeError) as exc_info:
+            await _post_canned(cloud_client, _mock_response(403, body))
+        assert not isinstance(exc_info.value, LLMAccountError)
+
+    async def test_403_with_a_non_json_body_stays_a_bare_runtime_error(self, cloud_client):
+        response = httpx.Response(
+            403, text="<html>Invalid API key</html>",
+            request=httpx.Request("POST", "https://example.com"),
+        )
+        with pytest.raises(RuntimeError) as exc_info:
+            await _post_canned(cloud_client, response)
+        assert not isinstance(exc_info.value, LLMAccountError)
+
+    async def test_403_with_an_absurdly_nested_body_stays_a_bare_runtime_error(self, cloud_client):
+        response = httpx.Response(
+            403, text="[" * 200_000, request=httpx.Request("POST", "https://example.com"),
+        )
+        with pytest.raises(RuntimeError, match="status 403"):
+            await _post_canned(cloud_client, response)
+
+    async def test_balance_signature_wins_over_the_key(self, cloud_client):
+        with pytest.raises(LLMBalanceError):
+            await _post_canned(cloud_client, _mock_response(403, NOVITA_BALANCE_BODY))
+
+
 class TestProviderShapedStatuses:
     """Exhausted 429s and 5xx responses are provider-shaped (decision D5, Wave 2
     T8): the provider can't serve anyone right now, so they surface as
     LLMUnavailableError — deferred and retried next cycle, never a strike
-    candidate. Request-specific non-200s (400/401/404/422…) stay RuntimeError."""
+    candidate. Request-specific non-200s (400/404/422…) stay RuntimeError."""
 
     async def test_exhausted_429_raises_unavailable_not_runtime(self, cloud_client):
         """A 429 that survives retry.py's budget is a sustained throttle — the

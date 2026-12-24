@@ -540,6 +540,41 @@ class TestTierQualityNotAttempted:
         assert "Parse/Network Failures" not in out
 
 
+class TestContradictingReplies:
+    def _metrics(self):
+        quality = "SIMPLE: OK\nCONCRETE: OK\nPERSONAL: OK\nDYNAMIC: OK"
+        rows = [_pred(story_id=f"c:{i}", predicted_themes={}, predicted_scores={"simple": 2})
+                for i in range(4)]
+        rows[0].scores_raw = "SIMPLE: GOOD\n" + quality
+        rows[1].themes_raw = (
+            "CHURCH: EMPHASIZED\nSCRIPTURE: PRESENT\nCHURCH: ABSENT\nSCRIPTURE: ABSENT"
+        )
+        rows[2].scores_raw, rows[2].themes_raw = quality, "CHURCH: PRESENT"
+        return compute_all_metrics(rows)
+
+    def test_stories_are_listed_per_kind_of_reply(self):
+        """rows[3] has no stored replies, as in old files."""
+        assert self._metrics()["contradicting_replies"] == {"quality": ["c:0"], "theme": ["c:1"]}
+
+    def test_report_prints_the_counts_only_when_there_are_any(self, capsys):
+        metrics = self._metrics()
+        print_report(_meta(), metrics)
+        out = capsys.readouterr().out
+        assert "  Contradicting quality answer lines: 1 story (c:0)\n" in out
+        assert "  Contradicting theme answer lines: 1 story (c:1)\n" in out
+        assert out.index("Contradicting quality") < out.index("--- Themes") < out.index(
+            "Contradicting theme"
+        )
+        metrics["contradicting_replies"] = {"quality": [], "theme": ["c:1", "c:2"]}
+        print_report(_meta(), metrics)
+        out = capsys.readouterr().out
+        assert "Contradicting theme answer lines: 2 stories (c:1, c:2)" in out
+        assert "Contradicting quality" not in out
+        metrics["contradicting_replies"] = {"quality": [], "theme": []}
+        print_report(_meta(), metrics)
+        assert "Contradicting" not in capsys.readouterr().out
+
+
 class TestThemeParseAnomalies:
     def test_invalid_token_and_empty_parse_detected(self):
         # Graded NAME: GRADE format (issue #53).

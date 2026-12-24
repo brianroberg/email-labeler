@@ -7,12 +7,14 @@ Privacy invariant: Person email bodies NEVER leave the local network.
 """
 
 import asyncio
+import json
 import logging
 import os
 import sys
 import time
 import tomllib
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,11 +22,18 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 
+import backlog
 from classifier import EmailClassifier, EmailLabel, SenderType, ThreadMetadata
 from config_utils import substitute_env_vars
 from gmail_utils import decode_body, get_header
 from labeler import LabelManager, _get_priority
-from llm_client import HALT_REPROBE_TIMEOUT, LLMBalanceError, LLMClient, LLMUnavailableError
+from llm_client import (
+    HALT_REPROBE_TIMEOUT,
+    LLMAccountError,
+    LLMAuthError,
+    LLMClient,
+    LLMUnavailableError,
+)
 from newsletter import (
     AssessmentSinkError,
     NewsletterClassifier,
@@ -40,7 +49,14 @@ from newsletter import (
     sink_writability_warning,
     write_assessment,
 )
-from notify import HaltNotifier, format_downtime, halt_message, resume_message
+from notify import (
+    HaltNotifier,
+    cleared_message,
+    format_downtime,
+    halt_message,
+    held_message,
+    resume_message,
+)
 from proxy_client import (
     TRANSIENT_TRANSPORT_ERRORS,
     GmailProxyClient,
@@ -232,13 +248,15 @@ class CycleFailure:
     threads failing with the same signature in one cycle look like one shared
     cause, not two coincidental poison threads. ``provider_shaped`` entries
     (proxy/LLM unavailability) never strike; they exist so the attribution can
-    spot the single-thread masquerade (see MasqueradeTracker).
+    spot the single-thread masquerade (see MasqueradeTracker). ``blamed`` is
+    set by the attribution on the entries it struck.
     """
 
     thread_id: str
     ids_to_mark: list[str]
     signature: str
     provider_shaped: bool = False
+    blamed: bool = False
 
 
 class MasqueradeTracker:
@@ -401,10 +419,16 @@ class ResultCache:
 DEFAULT_BALANCE_HALT_STRIKES = 3
 
 
-class DaemonHalt:
-    """Halt state for ONE function's account-level faults (provider out of funds).
+def _fault_kind(fault: LLMAccountError) -> str:
+    """What was refused and by which tier, as kept in the notify state."""
+    return f"{type(fault).__name__}/{fault.tier}"
 
-    Unlike a poison thread (FailureTracker's territory), an out-of-funds provider
+
+class DaemonHalt:
+    """Halt state for ONE function's account-level faults: a provider out of funds, or
+    one that refuses the API key (D24).
+
+    Unlike a poison thread (FailureTracker's territory), such a provider
     fails EVERY request it serves: retrying per-thread just re-fails that
     function's whole backlog every cycle, against a provider that cannot answer
     any of it. Tripping this stops the function. The slot self-heals (decision
@@ -413,8 +437,8 @@ class DaemonHalt:
     clears it too, since the state is in-memory. First tripper wins: threads in
     one asyncio.gather cycle may race to trip, and the reason must stay stable.
 
-    Tripping takes ``strikes_to_trip`` consecutive balance faults (config.toml
-    ``[daemon] balance_halt_strikes``), counted by ``record_balance_error``;
+    Tripping takes ``strikes_to_trip`` consecutive account faults (config.toml
+    ``[daemon] balance_halt_strikes``), counted by ``record_account_error``;
     ``record_success`` resets the count (D22) but does not clear a tripped
     slot — only the probe does that.
 
@@ -426,7 +450,7 @@ class DaemonHalt:
         self.strikes_to_trip = strikes_to_trip
         self.consecutive_faults = 0
         # The exception that tripped the slot — provenance for the notification.
-        self.fault: LLMBalanceError | None = None
+        self.fault: LLMAccountError | None = None
         # The LLMClient whose provider reported the fault; re-probed while tripped.
         self.probe_client: LLMClient | None = None
         # The cloud-tier client seen in the CURRENT streak, if any: preferred over
@@ -443,12 +467,16 @@ class DaemonHalt:
         # been made — last_notify_attempt_at records that first attempt.
         self.notified = False
         self.last_notify_attempt_at: float | None = None
+        # The fault (``_fault_kind``) a previous process of this container
+        # announced and that no answer has ended since (D24): the same halt found
+        # again after a restart is not announced again.
+        self.announced_before: str | None = None
 
     def trip(
         self,
         reason: str,
         *,
-        fault: LLMBalanceError | None = None,
+        fault: LLMAccountError | None = None,
         probe_client: LLMClient | None = None,
         now: float | None = None,
     ) -> None:
@@ -461,19 +489,20 @@ class DaemonHalt:
                 # (hours to days). Same object, so `halt.fault is exc` still holds.
                 fault.__traceback__ = None
             self.fault = fault
+            self.notified = fault is not None and self.announced_before == _fault_kind(fault)
             self.probe_client = probe_client
             self.tripped_at = time.monotonic() if now is None else now
             self.tripped_wall = time.time()
             self.last_probe_at = self.tripped_at
 
-    def record_balance_error(
+    def record_account_error(
         self,
-        exc: LLMBalanceError,
+        exc: LLMAccountError,
         *,
         probe_client: LLMClient | None = None,
         now: float | None = None,
     ) -> bool:
-        """Count one balance fault; trip at ``strikes_to_trip`` consecutive.
+        """Count one account fault (no funds, refused key); trip at ``strikes_to_trip`` consecutive.
 
         Returns True only on the call that trips the slot. A fault on an
         already-tripped slot changes nothing (first tripper wins). The client
@@ -492,12 +521,28 @@ class DaemonHalt:
         )
         return True
 
-    def record_success(self) -> None:
+    def record_success(self, tier: str | None = None) -> None:
         """A request this function's provider answered: the faults were not
         consecutive after all. Does not clear a tripped slot (D22: only the
-        probe resumes a halted function)."""
+        probe resumes a halted function).
+
+        ``tier`` is the client that answered (None: the function has only one).
+        Any answer restarts the count (D22), but a halt announced before a
+        restart is over only when the tier that caused it answers: VIP mail
+        goes to the local model alone and says nothing about the cloud key."""
         self.consecutive_faults = 0
         self._streak_cloud_client = None
+        if self.announced_before and (
+            tier is None or self.announced_before.endswith(f"/{tier}")
+        ):
+            self.announced_before = None
+
+    @property
+    def announced_kind(self) -> str | None:
+        """What a restarted daemon has to know was announced (None: nothing)."""
+        if self.notified and self.fault is not None:
+            return _fault_kind(self.fault)
+        return self.announced_before
 
     def clear(self) -> None:
         """Resume: the probe got an answer. Back to the untripped initial state."""
@@ -511,10 +556,18 @@ class DaemonHalt:
         self.last_probe_at = None
         self.notified = False
         self.last_notify_attempt_at = None
+        self.announced_before = None
 
     @property
     def tripped(self) -> bool:
         return self.reason is not None
+
+    @property
+    def remedy(self) -> str:
+        """What the operator has to do, for the repeated halt line."""
+        if isinstance(self.fault, LLMAuthError):
+            return "replace the API key in the environment and recreate the container"
+        return "add funds if the provider account is out of them"
 
     def probe_due(self, now: float, interval: float) -> bool:
         """True when this tripped slot's next re-probe is due: ``interval``
@@ -527,8 +580,8 @@ class DaemonHalt:
 class FunctionHalts:
     """Per-function halt state (decision D5's scope rule; D19).
 
-    The two functions fail independently, so an out-of-funds provider stops only
-    the function whose requests it was serving: a newsletter-tier balance fault
+    The two functions fail independently, so a provider that refuses the account stops only
+    the function whose requests it was serving: a newsletter-tier account fault
     halts newsletter grading while email triage keeps classifying, and vice
     versa. Each function owns a DaemonHalt slot (first-tripper-wins, cleared by
     a successful re-probe of its own provider — D22); the poll loop stands down
@@ -596,6 +649,11 @@ class FunctionHalts:
         return "; ".join(
             f"{name}: {h.reason}" for name, h in self.enabled_slots() if h.tripped
         )
+
+    def halted_remedy(self) -> str:
+        """The distinct remedies for the halted enabled functions, as one clause."""
+        remedies = [h.remedy for _name, h in self.enabled_slots() if h.tripped]
+        return "; ".join(dict.fromkeys(remedies))
 
 
 async def reprobe_halts(
@@ -707,6 +765,98 @@ async def notify_resumes(notifier: HaltNotifier, resumed: list[tuple[str, float]
         log.warning("Resume notification failed (%s: %s)", type(exc).__name__, exc)
 
 
+def load_notify_state(path: Path | None, halts: FunctionHalts) -> backlog.BacklogHolds:
+    """Read back what the previous process of this container had announced and
+    counted (D24): halts into *halts*, held-backlog clocks as the return value.
+    A missing file is a new container. An unusable one is ignored, with a WARNING."""
+    if path is None:
+        return backlog.BacklogHolds()
+    try:
+        state = json.loads(path.read_text())
+        holds = backlog.BacklogHolds.from_state(state["holds"])
+        announced = {name: state["halts"].get(name) for name, _slot in halts.enabled_slots()}
+        if any(not isinstance(kind, str | None) for kind in announced.values()):
+            raise ValueError("halts: not a kind of fault")
+    except FileNotFoundError:
+        return backlog.BacklogHolds()
+    except Exception as exc:  # noqa: BLE001 — a bad file must not stop the daemon at startup
+        log.warning("Ignoring unusable notify state in %s (%s)", path, type(exc).__name__)
+        return backlog.BacklogHolds()
+    for name, slot in halts.enabled_slots():
+        slot.announced_before = announced[name]
+    return holds
+
+
+class NotifyStateFile:
+    """Writes the state ``load_notify_state`` reads, when it has changed. A file
+    that cannot be written costs only the memory across a restart: one WARNING,
+    and the daemon goes on."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self._written: str | None = None
+        self._warned = False
+
+    def save(self, halts: FunctionHalts, holds: backlog.BacklogHolds) -> None:
+        if self.path is None:
+            return
+        text = json.dumps({
+            "halts": {name: slot.announced_kind for name, slot in halts.enabled_slots()},
+            "holds": holds.to_state(),
+        })
+        if text == self._written:
+            return
+        try:
+            # Replaced in one step: a process killed here leaves the old file whole.
+            partial = self.path.with_name(self.path.name + ".partial")
+            partial.write_text(text)
+            partial.replace(self.path)
+        except OSError as exc:
+            if not self._warned:
+                log.warning("Cannot save the notify state to %s: %s", self.path, exc)
+                self._warned = True
+            return
+        self._written = text
+        self._warned = False
+
+
+async def report_held_backlog(
+    holds: backlog.BacklogHolds,
+    evidence: backlog.CycleEvidence,
+    halts: FunctionHalts,
+    notifier: HaltNotifier,
+    *,
+    threshold: float,
+    retry_interval: float,
+    now: float,
+    busy: float = 0.0,
+) -> None:
+    """Feed one cycle to the held-backlog clocks and push what they show (D24):
+    once when a shared cause has held mail for ``threshold`` seconds, once when
+    that clears. It reads the cycle's outcome and changes nothing about it: no
+    strike, no label. A push that did not land is tried again once per
+    ``retry_interval``. Nothing raised here reaches the poll loop."""
+    try:
+        for route, seconds in holds.observe(evidence, now, busy):
+            title, body = cleared_message(backlog.ROUTES[route].label, seconds)
+            log.info("%s", body)
+            await notifier.send(title, body, priority="default")
+        for name, slot in halts.enabled_slots():
+            if slot.tripped:
+                holds.forget(name)
+        for route in holds.due(threshold, retry_interval, now):
+            title, body = held_message(
+                backlog.ROUTES[route].label, holds.causes(route), holds.failing_now(route),
+                holds.held_for(route),
+            )
+            log.error("Mail is being held — %s", " ".join(body.splitlines()))
+            landed = await notifier.send(title, body, priority="default")
+            # With notifications off the line above is the whole report.
+            holds.attempted(route, now, landed=landed or not notifier.enabled)
+    except Exception as exc:  # noqa: BLE001 — a notification must never fail the daemon
+        log.warning("Held-backlog report failed (%s: %s)", type(exc).__name__, exc)
+
+
 def attribute_cycle_failures(
     thread_items: list[tuple[str, list[str]]],
     results: list,
@@ -777,6 +927,7 @@ def attribute_cycle_failures(
             ", ".join(sorted({f.signature for f in shared})),
         )
     for f in striking:
+        f.blamed = True
         failure_tracker.record_failure(f.thread_id)
 
     # Masquerade bookkeeping (D5): success clears; exactly one provider-shaped
@@ -930,6 +1081,7 @@ async def process_single_thread(
     local_deferrals: list[str] | None = None,
     halts: "FunctionHalts | None" = None,
     result_cache: "ResultCache | None" = None,
+    evidence: "backlog.CycleEvidence | None" = None,
 ) -> bool:
     """Process a single thread through the classification pipeline.
 
@@ -962,10 +1114,14 @@ async def process_single_thread(
     counted in ``local_deferrals`` for the per-cycle summary instead (issue
     #24).
 
-    Halts are per-function (decision D5's scope rule, D19): a balance fault
+    Halts are per-function (decision D5's scope rule, D19): an account fault
     trips only the halted function's slot in ``halts``, and a thread whose own
     function is halted defers (returns False) without a CycleFailure — a halt
     is a deferral, not a failure to attribute.
+
+    ``evidence`` collects, for the held-backlog clocks (D24), which steps this
+    thread got through and at which one a failure stopped it. It is a report
+    only: nothing here reads it back.
 
     Args:
         thread_id: Gmail thread ID.
@@ -987,9 +1143,13 @@ async def process_single_thread(
     # the query (otherwise unmarked siblings re-surface it and the retry loop the
     # give-up exists to break never converges).
     ids_to_mark = msg_ids
+    if evidence is None:
+        evidence = backlog.CycleEvidence()
+    # The step under way, so that a failure is reported against the right one.
+    route = backlog.FETCH
     try:
         # Nothing this daemon still does can succeed: every enabled function is
-        # halted (each one's provider is out of funds account-wide), so don't
+        # halted (each one's provider refuses the whole account), so don't
         # even fetch. A PARTIAL halt keeps going — this thread's function isn't
         # known until it is routed, so the function-aware checks sit below
         # newsletter detection instead (decision D5's scope rule).
@@ -1001,6 +1161,7 @@ async def process_single_thread(
         # thread (the cloud/local semaphores gate only the classify calls).
         async with (fetch_sem or nullcontext()):
             thread_data = await proxy_client.get_thread(thread_id)
+        evidence.passed(route, thread_id)
         messages = thread_data.get("messages", [])
         if not messages:
             log.warning("Thread %s has no messages, skipping", thread_id)
@@ -1026,7 +1187,7 @@ async def process_single_thread(
         if newsletter_classifier and newsletter_recipient:
             if is_newsletter(messages, newsletter_recipient):
                 # This thread belongs to the newsletter function, and that
-                # function is halted (its provider is out of funds): defer —
+                # function is halted (its provider refuses the account): defer —
                 # no strike, no marker, nothing committed — and let email
                 # triage carry on. Also catches the sibling that tripped the
                 # halt while this thread was fetching, before any LLM request.
@@ -1056,6 +1217,7 @@ async def process_single_thread(
                 else:
                     transcript = format_thread_transcript(messages, max_thread_chars)
 
+                    route = backlog.GRADING
                     try:
                         async with cloud_sem:
                             # Grading is several LLM calls; each one the provider
@@ -1068,10 +1230,11 @@ async def process_single_thread(
                                     halts.newsletter.record_success if halts is not None else None
                                 ),
                             )
-                    except LLMBalanceError as exc:
-                        # The NEWSLETTER function's provider is out of funds. Its
+                    except LLMAccountError as exc:
+                        # The NEWSLETTER function's provider is out of funds or
+                        # refuses the key (D24). Its
                         # [newsletter.llm] endpoint is configured independently of
-                        # the email tiers (and LLMBalanceError carries no function
+                        # the email tiers (and LLMAccountError carries no function
                         # provenance), so the call site is what tells the two
                         # functions apart: halt newsletter grading only — email
                         # triage keeps running (decision D5's scope rule, D19).
@@ -1080,11 +1243,13 @@ async def process_single_thread(
                         # consecutive fault trips the slot; the poll loop's
                         # re-probe of the newsletter client clears it).
                         log.error("Newsletter thread %s deferred — %s", thread_id, exc)
+                        evidence.hold(route, thread_id, exc)
                         if halts is not None:
-                            halts.newsletter.record_balance_error(
+                            halts.newsletter.record_account_error(
                                 exc, probe_client=newsletter_classifier.cloud_llm
                             )
                         return False
+                    evidence.passed(route, thread_id)
                     if halts is not None:
                         # The whole grading landed (every call answered — on_answer
                         # above already recorded each; this keeps the reset explicit
@@ -1129,6 +1294,7 @@ async def process_single_thread(
                 # re-grades and re-appends; D18's newest-timestamp dedup on read
                 # is the backstop for that record.
                 if newsletter_output_file and not cached_nl.assessment_written:
+                    route = backlog.SINK
                     try:
                         write_assessment(
                             output_file=newsletter_output_file,
@@ -1161,12 +1327,15 @@ async def process_single_thread(
                         # strike candidate (decision D5).
                         raise AssessmentSinkError(str(exc)) from exc
                     cached_nl.assessment_written = True
+                    evidence.passed(route, thread_id)
 
+                route = backlog.LABEL_WRITE
                 await label_manager.apply_newsletter_classification(
                     message_ids=all_msg_ids,
                     tier=best_tier,
                     themes=all_themes,
                 )
+                evidence.passed(route, thread_id)
                 if result_cache is not None:
                     result_cache.clear(thread_id)
 
@@ -1187,7 +1356,7 @@ async def process_single_thread(
             return False
 
         # This thread belongs to the email function, and that function is halted
-        # (its provider is out of funds): defer — no strike, no marker — while
+        # (its provider refuses the account): defer — no strike, no marker — while
         # newsletter grading carries on. Deliberately ABOVE the max-priority
         # branch below, so a halted email function commits nothing at all, not
         # even a mark_processed write. Also catches the sibling that tripped the
@@ -1205,7 +1374,9 @@ async def process_single_thread(
             # as the no-downgrade branch below). ids_to_mark was upgraded to all_msg_ids
             # above the priority check, so a failed write here gives up on the whole
             # thread, not just the query stubs.
+            route = backlog.LABEL_WRITE
             await label_manager.mark_processed(all_msg_ids)
+            evidence.passed(route, thread_id)
             if result_cache is not None:
                 result_cache.clear(thread_id)
             log.info("Thread %s already at max priority, marking processed", thread_id)
@@ -1257,28 +1428,35 @@ async def process_single_thread(
             transcript = format_thread_transcript(messages, max_thread_chars)
 
             # Stage 1: classify sender (always cloud LLM)
+            route = backlog.CLOUD
             async with cloud_sem:
                 sender_type, sender_raw, sender_cot = await classifier.classify_sender(metadata)
+            if sender_raw != "VIP" and sender_type == SenderType.PERSON:
+                evidence.passed(route, thread_id)
             if halts is not None and sender_raw != "VIP":
                 # The cloud provider answered Stage 1: whatever Stage 2 does (the
-                # local tier may be offline), the email function's provider is not
-                # out of funds, so its consecutive-fault count restarts here (D22
+                # local tier may be offline), the email function's provider serves
+                # this account, so its consecutive-fault count restarts here (D22
                 # item 2). The VIP short-circuit makes no LLM call and so says
                 # nothing about the provider.
-                halts.email.record_success()
+                halts.email.record_success("cloud")
 
             # Stage 2: classify email (routed by sender type)
             if sender_type == SenderType.PERSON:
+                route = backlog.PERSON_LABEL
                 async with local_sem:
                     result = await classifier.classify(metadata, transcript, sender_type, sender_raw)
             else:
                 async with cloud_sem:
                     result = await classifier.classify(metadata, transcript, sender_type, sender_raw)
 
+            evidence.passed(route, thread_id)
             if halts is not None:
                 # Stage 2 answered too. Stage 1 already recorded its answer above;
                 # this covers the VIP path, whose only LLM call is Stage 2 (D22).
-                halts.email.record_success()
+                halts.email.record_success(
+                    "local" if sender_type == SenderType.PERSON else "cloud"
+                )
 
             label = result.label
             applied_sender_type = result.sender_type
@@ -1289,6 +1467,7 @@ async def process_single_thread(
                     thread_id, fingerprint, CachedEmailResult(label, applied_sender_type)
                 )
 
+        route = backlog.LABEL_WRITE
         # Enforce no-downgrade
         new_priority = _get_priority(label)
         if existing_priority is not None and existing_priority >= new_priority:
@@ -1300,6 +1479,7 @@ async def process_single_thread(
             )
             # Still mark as processed so the thread isn't retried every cycle
             await label_manager.mark_processed(all_msg_ids)
+            evidence.passed(route, thread_id)
             if result_cache is not None:
                 result_cache.clear(thread_id)
             return True
@@ -1309,6 +1489,7 @@ async def process_single_thread(
         # each modify_message call, so a large max_emails_per_cycle can't
         # burst one concurrent write per message.
         await label_manager.apply_classification(all_msg_ids, label, applied_sender_type)
+        evidence.passed(route, thread_id)
         if result_cache is not None:
             result_cache.clear(thread_id)
         log.info(
@@ -1324,7 +1505,7 @@ async def process_single_thread(
             log.debug("Thread %s CoT — label: %s", thread_id, result.label_cot)
         return True
 
-    except AssessmentSinkError:
+    except AssessmentSinkError as exc:
         # The assessments sink itself failed — a read-only bind mount, a full
         # disk, bad permissions. Shared cause (decision D5's sink corollary):
         # the disk is the problem, not this newsletter, so it never counts
@@ -1334,6 +1515,7 @@ async def process_single_thread(
         # ERROR line at the raise site (with the resolved path) already fired,
         # and with the ResultCache (issue #29) the retry re-attempts only the
         # JSONL write: the grading is cached, so "forever" costs no LLM spend.
+        evidence.hold(route, thread_id, exc)
         return False
     except LLMUnavailableError as exc:
         # LLM endpoint can't serve requests right now — unreachable, dropped
@@ -1357,6 +1539,7 @@ async def process_single_thread(
                 local_deferrals.append(thread_id)
         else:
             log.warning("LLM unavailable processing thread %s: %s", thread_id, exc)
+            evidence.hold(route, thread_id, exc)
             if cycle_failures is not None:
                 cycle_failures.append(CycleFailure(
                     thread_id, ids_to_mark, type(exc).__qualname__, provider_shaped=True,
@@ -1374,6 +1557,7 @@ async def process_single_thread(
         # MasqueradeTracker and escalate with a distinct repeated ERROR, retried
         # forever rather than abandoned.
         log.warning("api-proxy unavailable processing thread %s: %s", thread_id, exc)
+        evidence.hold(route, thread_id, exc)
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(
                 thread_id, ids_to_mark, type(exc).__qualname__, provider_shaped=True,
@@ -1399,6 +1583,7 @@ async def process_single_thread(
         # one does it's still a transient outage — provider-shaped (D5): retry next
         # cycle, never strike.
         log.warning("Connection error processing thread %s: %s", thread_id, exc)
+        evidence.hold(route, thread_id, exc)
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(
                 thread_id, ids_to_mark, type(exc).__qualname__, provider_shaped=True,
@@ -1410,33 +1595,46 @@ async def process_single_thread(
         # correlation blames the thread, so one huge thread can't be retried
         # forever. (Connect/pool timeouts are LLMUnavailableError, handled above.)
         log.error("Timeout processing thread %s: %s", thread_id, exc)
+        if route != backlog.PERSON_LABEL:
+            # A laptop that goes to sleep in the middle of an answer times out
+            # too, so for the held-backlog clocks a slow local model counts as an
+            # unreachable one: routine (issue #24).
+            evidence.hold(route, thread_id, exc)
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(thread_id, ids_to_mark, type(exc).__qualname__))
         return False
-    except LLMBalanceError as exc:
-        # Account-wide, not a thread fault (and must precede the RuntimeError arm,
-        # which it subclasses): don't count toward give-up, don't mark anything —
+    except LLMAccountError as exc:
+        # No funds or a refused key (D24): account-wide, not a thread fault (and
+        # must precede the RuntimeError arm, which it subclasses): don't count
+        # toward give-up, don't mark anything —
         # the thread is re-processed once the function resumes. Reaching this
         # arm means the fault came from the EMAIL pipeline's tiers (the
-        # newsletter branch traps its own balance faults at the call site), so
+        # newsletter branch traps its own account faults at the call site), so
         # it halts email triage only — newsletter grading keeps running
         # (decision D5's scope rule, D19). The balance_halt_strikes-th
         # consecutive fault trips the slot (D22); the client to re-probe is the
         # tier that raised — normally cloud; local only with a public stand-in
         # on that slot (D4), and even then a cloud client seen earlier in the
-        # streak is preferred (DaemonHalt.record_balance_error).
+        # streak is preferred (DaemonHalt.record_account_error).
         log.error("Thread %s deferred — %s", thread_id, exc)
-        if halts is not None:
+        evidence.hold(route, thread_id, exc)
+        # A refused key at the LOCAL address stays out of the halt (D24): VIP mail
+        # makes no cloud call that would restart the count, and a halt would stop
+        # the service mail the cloud still sorts until the laptop answers a probe.
+        # The held-backlog clock of the person label reports it once two wait.
+        local_refusal = isinstance(exc, LLMAuthError) and exc.tier == "local"
+        if halts is not None and not local_refusal:
             probe_client = (
                 classifier.local_llm if exc.tier == "local" else classifier.cloud_llm
             )
-            halts.email.record_balance_error(exc, probe_client=probe_client)
+            halts.email.record_account_error(exc, probe_client=probe_client)
         return False
     except RuntimeError as exc:
-        # Request-specific LLM failure — a non-balance 4xx-shaped response, or an
+        # Request-specific LLM failure — a 4xx that is neither about funds nor about the key, or an
         # unusable reply (LLMContentError): a strike candidate under the cycle
         # attribution (D5).
         log.error("Thread %s: %s", thread_id, exc)
+        evidence.hold(route, thread_id, exc)
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(thread_id, ids_to_mark, type(exc).__qualname__))
         return False
@@ -1446,6 +1644,7 @@ async def process_single_thread(
         # while a code bug failing every thread the same way correlates to
         # shared-cause (no strikes, loud, backlog kept).
         log.exception("Error processing thread %s", thread_id)
+        evidence.hold(route, thread_id, exc)
         if cycle_failures is not None:
             cycle_failures.append(CycleFailure(thread_id, ids_to_mark, type(exc).__qualname__))
         return False
@@ -1529,6 +1728,7 @@ async def verify_labels_with_retry(
     label_manager: LabelManager,
     initial_backoff: int = 5,
     max_backoff: int = 60,
+    on_failure: "Callable[[Exception], Awaitable[None]] | None" = None,
 ) -> list[str]:
     """Verify required Gmail labels, waiting out a transiently-unreachable proxy.
 
@@ -1554,6 +1754,10 @@ async def verify_labels_with_retry(
     do NOT catch), a bad key (``ProxyAuthError``), a blocked op
     (``ProxyForbiddenError``), or a programming error.
 
+    ``on_failure`` is awaited for every failed attempt, permanent ones included,
+    before the wait or the raise: this waits outside the poll loop, so without
+    it an outage that is there at startup would go unreported (D24).
+
     Returns the list of missing label names (see LabelManager.verify_labels).
     """
     proxy_url = label_manager.proxy.proxy_url
@@ -1568,8 +1772,14 @@ async def verify_labels_with_retry(
                 type(exc).__name__,
                 backoff,
             )
+            if on_failure is not None:
+                await on_failure(exc)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, max_backoff)
+        except Exception as exc:
+            if on_failure is not None:
+                await on_failure(exc)
+            raise
 
 
 def preflight_assessment_sink(output_file: str) -> None:
@@ -1747,7 +1957,7 @@ async def run_daemon() -> None:
     # LLM re-run. Session-scoped, like the tracker.
     result_cache = ResultCache()
 
-    # Account-level fault switches (provider out of funds), one per function
+    # Account-level fault switches (provider out of funds or refusing the key), one per function
     # (decision D5's scope rule, D19): a tripped slot stops that function until
     # its re-probe gets an answer (D22); the poll loop stands down only once
     # every enabled function is halted. Session-scoped. Both knobs are homed in
@@ -1761,6 +1971,9 @@ async def run_daemon() -> None:
         )
         halt_probe_interval_default = positive_int_setting(
             daemon_config, "halt_probe_interval_seconds", 3600
+        )
+        held_backlog_push_seconds = positive_int_setting(
+            daemon_config, "held_backlog_push_seconds", 10800
         )
     except ValueError as exc:
         log.error("%s", exc)
@@ -1776,9 +1989,30 @@ async def run_daemon() -> None:
     # Push on halt and on resume (D22). Disabled — one WARNING here, then
     # no-ops — unless NTFY_URL and NTFY_TOKEN are both set.
     notifier = HaltNotifier.from_env()
+    # What was announced before a restart of this container, and how long mail
+    # had been held by then (D24).
+    notify_state_path = daemon_config.get("notify_state_file")
+    notify_state_path = Path(notify_state_path) if notify_state_path else None
+    holds = load_notify_state(notify_state_path, halts)
+    notify_state = NotifyStateFile(notify_state_path)
+
+    async def report_cycle(evidence: backlog.CycleEvidence, busy: float = 0.0) -> None:
+        await report_held_backlog(
+            holds, evidence, halts, notifier,
+            threshold=held_backlog_push_seconds, retry_interval=halt_probe_interval,
+            now=time.time(), busy=busy,
+        )
+        notify_state.save(halts, holds)
+
+    async def report_startup_failure(exc: Exception) -> None:
+        # No mail is read while this lasts, just as when the poll fails. Its
+        # success is not reported as a pass: the first poll answers for the poll.
+        evidence = backlog.CycleEvidence()
+        evidence.hold(backlog.POLL, "poll", exc)
+        await report_cycle(evidence)
 
     # Wait for a transiently-unreachable api-proxy to come up, then verify labels.
-    missing = await verify_labels_with_retry(label_manager)
+    missing = await verify_labels_with_retry(label_manager, on_failure=report_startup_failure)
     if missing:
         log.error("Missing Gmail labels: %s", missing)
         log.error("Create these labels manually in Gmail before running the daemon.")
@@ -1810,13 +2044,14 @@ async def run_daemon() -> None:
         await notify_new_halts(halts, notifier, halt_probe_interval, now)
         resumed = await reprobe_halts(halts, now, halt_probe_interval)
         await notify_resumes(notifier, resumed)
+        notify_state.save(halts, holds)
         if narrowed_by_halt and not halts.email.tripped:
             # Email triage resumed: its backlog must be fetched again.
             gmail_query = base_query
             narrowed_by_halt = False
             log.info("Email triage resumed — Gmail query restored: %s", gmail_query)
         if halts.all_halted:
-            # Every enabled function's provider is out of funds, and such a fault
+            # Every enabled function's provider refuses the account, and such a fault
             # fails EVERY request — polling on would only burn the backlog into
             # agent/attempted. Stand down but stay alive: the heartbeat stays
             # fresh (deliberately halted, not hung), and the instruction repeats
@@ -1824,10 +2059,10 @@ async def run_daemon() -> None:
             # re-probe above is the reset (a restart also clears the in-memory
             # state, but is no longer required — D22).
             log.error(
-                "Daemon halted — every enabled function stopped (%s). Add funds if "
-                "the provider account is out of them; the daemon re-probes the "
+                "Daemon halted — every enabled function stopped (%s). To fix: "
+                "%s; the daemon re-probes the "
                 "provider every %ds and resumes on its own once it answers.",
-                halts.halted_summary(), halt_probe_interval,
+                halts.halted_summary(), halts.halted_remedy(), halt_probe_interval,
             )
             try:
                 healthcheck_file.write_text(str(asyncio.get_event_loop().time()))
@@ -1842,12 +2077,12 @@ async def run_daemon() -> None:
             # A PARTIAL halt: one function is stopped, the other still has work
             # to do, so the loop keeps polling. The halted function must not go
             # quiet about it — same repeated-ERROR discipline as the full
-            # stand-down, naming which function needs the funds.
+            # stand-down, naming which function needs what.
             log.error(
-                "Function halted — %s. Add funds if the provider account is out of "
-                "them; the daemon re-probes the provider every %ds and resumes on its "
-                "own once it answers; the other function keeps running.",
-                halts.halted_summary(), halt_probe_interval,
+                "Function halted — %s. To fix: %s; the daemon re-probes the "
+                "provider every %ds and resumes on its own once it answers; "
+                "the other function keeps running.",
+                halts.halted_summary(), halts.halted_remedy(), halt_probe_interval,
             )
             if halts.email_only_halted and not narrowed_by_halt:
                 # Email triage is stopped but newsletter grading is not: narrow
@@ -1863,8 +2098,14 @@ async def run_daemon() -> None:
                     "function: %s",
                     gmail_query,
                 )
+        evidence = backlog.CycleEvidence()
         try:
-            response = await proxy_client.list_messages(q=gmail_query, max_results=max_emails)
+            try:
+                response = await proxy_client.list_messages(q=gmail_query, max_results=max_emails)
+            except Exception as exc:
+                evidence.hold(backlog.POLL, "poll", exc)
+                raise
+            evidence.passed(backlog.POLL, "poll")
             messages = response.get("messages", [])
 
             if proxy_lost:
@@ -1909,6 +2150,7 @@ async def run_daemon() -> None:
                         local_deferrals=local_deferrals,
                         halts=halts,
                         result_cache=result_cache,
+                        evidence=evidence,
                     )
                     for tid, msg_ids in thread_items
                 ),
@@ -1919,6 +2161,7 @@ async def run_daemon() -> None:
             struck_out = attribute_cycle_failures(
                 thread_items, results, cycle_failures, failure_tracker, masquerade_tracker,
             )
+            evidence.release(f.thread_id for f in cycle_failures if f.blamed)
             for entry in struck_out:
                 await _mark_thread_attempted(
                     entry.thread_id, entry.ids_to_mark, failure_tracker, label_manager,
@@ -1984,6 +2227,10 @@ async def run_daemon() -> None:
             log.exception("Error in poll cycle")
             backoff = min(backoff * 2, poll_interval * 10)
             idle_state.reset()
+
+        # After the cycle's own work and outside its try: a poll that failed is
+        # evidence too.
+        await report_cycle(evidence, busy=time.monotonic() - now)
 
         await asyncio.sleep(backoff)
 

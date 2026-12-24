@@ -17,7 +17,7 @@ from enum import Enum
 from pathlib import Path
 
 from gmail_utils import get_header
-from llm_client import LLMBalanceError, LLMClient, LLMContentError, LLMUnavailableError
+from llm_client import LLMAccountError, LLMClient, LLMContentError, LLMUnavailableError
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 # of the per-story isolation handlers (to the daemon's cycle attribution, or to
 # the newsletter function's halt) instead of committing a permanently mis-graded
 # newsletter. Single-sourced so the quality and theme arms can't drift apart.
-_PIPELINE_WIDE_ERRORS = (LLMUnavailableError, LLMContentError, LLMBalanceError)
+_PIPELINE_WIDE_ERRORS = (LLMUnavailableError, LLMContentError, LLMAccountError)
 
 
 class NewsletterTier(Enum):
@@ -54,13 +54,28 @@ _SCORE_TOKENS = {"POOR": 1, "OK": 2, "GOOD": 3}
 # emphasized ever appear in a stored dict (see classify_theme_line / parse_themes).
 _THEME_GRADE_TOKENS = {"ABSENT": "absent", "PRESENT": "present", "EMPHASIZED": "emphasized"}
 
-# One-per-line theme matcher, single-sourced here so the production parser
-# (parse_themes) and the eval anomaly detectors share identical format knowledge
-# and cannot drift (Finding 2). Unanchored ``search`` tolerates leading list
-# markers/markdown (mirrors parse_quality_scores); ``([A-Za-z]+)`` captures ANY
-# grade word so a misspelled grade is still recognized as a line yet rejected as
-# a grade — surfacing it as a near-miss instead of being silently skipped.
-_THEME_LINE_RE = re.compile(r"([A-Za-z_]+)\s*:\s*([A-Za-z]+)")
+# An answer line of a grading reply: it BEGINS with the name, after an optional
+# list marker and markdown emphasis, so a grade mentioned inside a sentence is not
+# read as the grade given (issue #91). Any symbol may be the marker except the
+# quotation marks, brackets and dots listed here and ~: such a line mentions a grade.
+# Both grade parsers and the eval anomaly detectors use it, so their format knowledge
+# cannot drift (Finding 2). The last group captures ANY word, so a misspelled grade
+# is still recognized as a line yet rejected as a grade.
+_MARKER = r"""(?:_|[^\w"'“”„‘’«»(\[{<~.…])"""
+_ANSWER_LINE_RE = re.compile(
+    rf"{_MARKER}*(?:(?:\(?\d+[.)]|\d+\ufe0f?\u20e3|\[[xX]\]){_MARKER}*)?"
+    r"([A-Za-z]+(?:_[A-Za-z]+)*)[\s*`_]*:[\s*`_]*([A-Za-z]+)"
+)
+
+# What is left of a think block whose opening tag is not in the reply. The answer
+# may follow it on the same line.
+_THINK_CLOSE_RE = re.compile(r"</<?think(?:ing)?\s*>>?", re.IGNORECASE)
+
+
+def _answer_line(line: str) -> tuple[str, str] | None:
+    """The ``(NAME, WORD)`` a line answers with, uppercased, or None."""
+    match = _ANSWER_LINE_RE.match(_THINK_CLOSE_RE.split(line)[-1])
+    return (match.group(1).upper(), match.group(2).upper()) if match else None
 
 
 def classify_theme_line(line: str) -> tuple[str, str | None, str | None]:
@@ -74,22 +89,24 @@ def classify_theme_line(line: str) -> tuple[str, str | None, str | None]:
     Kinds:
       - ``"blank"`` — whitespace-only line; ignore it.
       - ``"theme"`` — an in-taxonomy grading. ``name`` is the lowercased theme,
-        ``grade`` one of "absent"/"present"/"emphasized". parse_themes stores it
-        iff the grade is not "absent".
+        ``grade`` one of "absent"/"present"/"emphasized". Of several such lines
+        for one theme parse_themes takes the last, and stores it iff the grade is
+        not "absent".
       - ``"off_taxonomy"`` — a ``NAME: GRADE`` line with a valid grade token but an
         off-taxonomy ``name`` (returned UPPERCASE); parse_themes drops it.
-      - ``"anomalous"`` — a non-blank line that is not a recognizable grading (no
-        ``NAME: WORD`` pair, or a WORD that is not a grade token); parse_themes
+      - ``"anomalous"`` — a non-blank line that is not a recognizable grading (it
+        does not begin with a ``NAME: WORD`` pair, or the WORD is not a grade
+        token); parse_themes
         skips it. Off-taxonomy and anomalous lines are exactly the non-blank lines
         parse_themes does NOT accept — the diagnostics surface both (Finding 3).
     """
     if not line.strip():
         return "blank", None, None
-    match = _THEME_LINE_RE.search(line)
-    if not match:
+    answer = _answer_line(line)
+    if answer is None:
         return "anomalous", None, None
-    name = match.group(1).upper()
-    grade = _THEME_GRADE_TOKENS.get(match.group(2).upper())
+    name = answer[0]
+    grade = _THEME_GRADE_TOKENS.get(answer[1])
     if grade is None:
         return "anomalous", None, None
     if name in _VALID_THEMES:
@@ -163,19 +180,23 @@ def parse_quality_scores(raw: str) -> dict[str, int] | None:
     Each dimension is graded POOR/OK/GOOD (mapped to 1/2/3). Returns None if any
     dimension is missing or its value is not one of those tokens (a legacy digit
     or an unknown word is a parse failure, not a clamped score).
+
+    Only answer lines count (``_answer_line``), and the last one for a dimension
+    wins: the prompt asks for the reasoning first and the answer last (issue #91).
     """
-    if not raw.strip():
+    grades = dict(_quality_answers(raw))
+    if any(dim not in grades for dim in _DIMENSIONS):
         return None
+    return {dim: _SCORE_TOKENS[grades[dim]] for dim in _DIMENSIONS}
 
-    scores = {}
-    for dim in _DIMENSIONS:
-        pattern = rf"{dim.upper()}\s*:\s*(POOR|OK|GOOD)\b"
-        match = re.search(pattern, raw, flags=re.IGNORECASE)
-        if not match:
-            return None
-        scores[dim] = _SCORE_TOKENS[match.group(1).upper()]
 
-    return scores
+def _quality_answers(raw: str) -> list[tuple[str, str]]:
+    """Every readable quality answer line in order, as (dimension, grade token)."""
+    answers = [_answer_line(line) for line in raw.splitlines()]
+    return [
+        (a[0].lower(), a[1]) for a in answers
+        if a and a[0].lower() in _DIMENSIONS and a[1] in _SCORE_TOKENS
+    ]
 
 
 def parse_themes(raw: str) -> dict[str, str]:
@@ -184,20 +205,55 @@ def parse_themes(raw: str) -> dict[str, str]:
     Each recognized theme line is ``THEME: ABSENT|PRESENT|EMPHASIZED``. Returns a
     dict mapping lowercase theme name -> "present"/"emphasized"; Absent themes and
     unrecognized names are omitted. Returns an empty dict for a NONE response.
+    The last answer line for a theme wins, an ABSENT one included (issue #91).
     """
     stripped = raw.strip()
     if not stripped or stripped.upper() == "NONE":
         return {}
 
-    themes: dict[str, str] = {}
-    for line in stripped.splitlines():
-        kind, name, grade = classify_theme_line(line)
-        # Store only in-taxonomy present/emphasized gradings; absent is omitted,
-        # off-taxonomy/anomalous lines are dropped (surfaced by the eval detectors).
-        if kind == "theme" and grade != "absent":
-            themes[name] = grade
+    # Absent is omitted from the result, not from the reading: it overrules an
+    # earlier line for the same theme.
+    grades = dict(_theme_answers(stripped))
+    return {name: grade for name, grade in grades.items() if grade != "absent"}
 
-    return themes
+
+def _theme_answers(raw: str) -> list[tuple[str, str]]:
+    """Every in-taxonomy theme answer line in order, as (theme, grade). Off-taxonomy
+    and anomalous lines are dropped (surfaced by the eval detectors)."""
+    classified = [classify_theme_line(line) for line in raw.splitlines()]
+    return [(name, grade) for kind, name, grade in classified if kind == "theme"]
+
+
+def contradicting_quality_grades(raw: str) -> dict[str, list[str]]:
+    """Dimensions whose answer lines disagree, each with its grades in reply order."""
+    return _contradictions(_quality_answers(raw))
+
+
+def contradicting_theme_grades(raw: str) -> dict[str, list[str]]:
+    """Themes whose answer lines disagree, each with its grades in reply order."""
+    return _contradictions([(name, grade.upper()) for name, grade in _theme_answers(raw)])
+
+
+def _contradictions(answers: list[tuple[str, str]]) -> dict[str, list[str]]:
+    by_name: dict[str, list[str]] = {}
+    for name, grade in answers:
+        by_name.setdefault(name, []).append(grade)
+    return {name: grades for name, grades in by_name.items() if len(set(grades)) > 1}
+
+
+def _warn_of_contradictions(
+    kind: str, contradictions: dict[str, list[str]], text: str, *, graded: bool = True
+) -> None:
+    """Make a reply that contradicts itself visible. Using the last line is a
+    placeholder until one has been seen and ruled on (issue #91)."""
+    if contradictions:
+        log.warning(
+            "Contradicting %s answer lines%s (%s) for story: %s",
+            kind,
+            ", the last one counts" if graded else "",
+            "; ".join(f"{name} {', '.join(grades)}" for name, grades in contradictions.items()),
+            text[:60],
+        )
 
 
 def compute_tier(scores: dict[str, int]) -> NewsletterTier:
@@ -565,6 +621,9 @@ class NewsletterClassifier:
             include_thinking=True,
         )
         scores = parse_quality_scores(raw)
+        _warn_of_contradictions(
+            "quality", contradicting_quality_grades(raw), text, graded=scores is not None
+        )
         return scores, cot
 
     async def classify_themes(self, text: str) -> tuple[dict[str, str], str]:
@@ -575,6 +634,7 @@ class NewsletterClassifier:
             user_content,
             include_thinking=True,
         )
+        _warn_of_contradictions("theme", contradicting_theme_grades(raw), text)
         return parse_themes(raw), cot
 
     async def classify_newsletter(
@@ -601,8 +661,8 @@ class NewsletterClassifier:
         propagates so the daemon retries the whole newsletter thread next cycle,
         rather than committing a permanently mis-graded newsletter (empty
         tier/themes) and marking it processed. Mirrors the email pipeline's
-        transient-outage guarantee. An out-of-funds provider (LLMBalanceError)
-        propagates likewise: the thread stays unprocessed and the NEWSLETTER
+        transient-outage guarantee. A provider that is out of funds or refuses
+        the API key (LLMAccountError) propagates likewise: the thread stays unprocessed and the NEWSLETTER
         function halts (on the third consecutive fault) until its re-probe
         finds the provider answering again (D22) — email triage keeps running
         on its own tiers (decision D5's scope rule, D19).
@@ -626,9 +686,11 @@ class NewsletterClassifier:
                     result.scores = scores
                     result.average_score = sum(scores.values()) / len(scores)
                     result.tier = compute_tier(scores)
+                else:
+                    log.warning("No readable quality grades, story left without scores: %s", text[:60])
             except _PIPELINE_WIDE_ERRORS:
                 # transient outage, a content-less response (issue #30), or an
-                # out-of-funds provider: all affect every story, so propagate
+                # out-of-funds or key-refusing provider: all affect every story, so propagate
                 # (to the cycle attribution, or to the newsletter function's
                 # halt) rather than commit a permanently mis-graded (empty)
                 # newsletter.

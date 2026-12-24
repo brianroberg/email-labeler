@@ -6,6 +6,7 @@ Handles thinking tag stripping for reasoning models.
 
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -127,39 +128,75 @@ _BALANCE_SIGNATURE = re.compile(
 # a push) is worse than letting a rare 429-signaled
 # out-of-funds be retried as provider unavailability (decision D19) — it
 # defers threads each cycle and never strikes (D5). Its visibility is the
-# per-thread WARNING and the cycle summary, not an ERROR: an account-wide 429
-# fails every thread, and neither loud path covers that (the shared-cause line
-# is emitted over candidate failures only, and the masquerade escalation wants
-# exactly one affected thread while siblings succeed).
+# per-thread WARNING and the cycle summary, and the held-mail push once it has
+# lasted for hours (D24): neither of D5's loud paths covers a 429 that fails
+# every thread (the shared-cause line is emitted over candidate failures only,
+# and the masquerade escalation wants exactly one affected thread while siblings
+# succeed).
 _BALANCE_SIGNATURE_STATUSES = frozenset({400, 403})
 
 
-class LLMBalanceError(RuntimeError):
-    """The provider account is out of funds/credit (e.g. Novita's 403 NOT_ENOUGH_BALANCE).
+# What a 403 has to say before it counts as "the key was refused" (decision D24,
+# issue #94). A 403 also answers a model that is not enabled, a blocked region or
+# a content refusal, and an error body can quote the email it refused, so the
+# body text as a whole is never searched. Two places are read: the machine-
+# readable code fields, compared whole, and the provider's own message, which
+# has to START with a statement about the key.
+_AUTH_CODES = frozenset(
+    {"failed_to_auth", "invalid_api_key", "api_key_invalid", "authentication_error"}
+)
+_AUTH_MESSAGE = re.compile(
+    r"\s*(?:failed to authenticate api key"
+    r"|(?:invalid|incorrect|expired|revoked|disabled) api key"
+    r"|(?:the |your |this )?api key (?:is|was|has been) "
+    r"(?:invalid|incorrect|expired|revoked|disabled))",
+    re.IGNORECASE,
+)
 
-    Account-wide, not request-specific: if one request fails for lack of balance,
-    every subsequent request to the same provider will too. The daemon therefore
+
+def _says_key_refused(response: httpx.Response) -> bool:
+    """True when a 403's body says the API key itself was refused."""
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(body, dict):
+        return False
+    error = body.get("error")
+    scopes = [body, error] if isinstance(error, dict) else [body]
+    codes = [scope.get(field) for scope in scopes for field in ("reason", "code", "type", "status")]
+    messages = [scope.get("message") for scope in scopes] + [error]
+    return any(isinstance(c, str) and c.strip().lower() in _AUTH_CODES for c in codes) or any(
+        isinstance(m, str) and _AUTH_MESSAGE.match(m) for m in messages
+    )
+
+
+class LLMAccountError(RuntimeError):
+    """The provider refuses this ACCOUNT, not this request: no funds, or no valid key.
+
+    If one request fails this way, every later request to the same provider will
+    too. The daemon therefore
     treats this as a halt condition (stop the affected function, notify the
     operator, re-probe the provider on a slow schedule and resume when it
     answers — decision D22) rather than a per-thread give-up: the failing thread
     is left unprocessed so it is retried once the function resumes. The halt is
     per-FUNCTION (decision D5's scope rule, D19): this error carries no function
     provenance, so the daemon's call site decides which function stops — email
-    triage keeps running when the newsletter provider is the broke one, and vice
-    versa. Subclasses ``RuntimeError`` so callers unaware of it (evals) still see
-    a generic LLM failure; the daemon must catch it *before* its
+    triage keeps running when the newsletter provider is the refusing one, and
+    vice versa. Subclasses ``RuntimeError`` so callers unaware of it (evals) still
+    see a generic LLM failure; the daemon must catch it *before* its
     ``except RuntimeError`` arm.
 
     Structured provenance (issue #73), all optional so a bare
     ``LLMBalanceError("msg")`` still constructs: ``tier`` (the raising client's
     tier — which of the email function's two clients to re-probe), ``model``,
-    ``status_code``, ``detail`` (the provider's response body, truncated — for
-    the log and the message text) and ``signature`` (the short recognised
-    balance phrase the match hit, e.g. ``NOT_ENOUGH_BALANCE``; None for a 402,
-    which is a balance error on status alone). The halt notification is
-    composed from tier, model, status_code and signature — never from
-    ``detail``, which is provider data a 400 can echo the request into
-    (review of PR #81).
+    ``host`` (the endpoint's host name alone), ``status_code``, ``detail`` (the
+    provider's response body, truncated — for the log and the message text) and
+    ``signature`` (the short recognised balance phrase the match hit, e.g.
+    ``NOT_ENOUGH_BALANCE``; None for a 402, which is a balance error on status
+    alone, and for a refused key). The halt notification is composed from the
+    other fields — never from ``detail``, which is provider data a 400 can echo
+    the request into (review of PR #81).
     """
 
     def __init__(
@@ -168,6 +205,7 @@ class LLMBalanceError(RuntimeError):
         *,
         tier: str | None = None,
         model: str | None = None,
+        host: str | None = None,
         status_code: int | None = None,
         detail: str = "",
         signature: str | None = None,
@@ -175,9 +213,19 @@ class LLMBalanceError(RuntimeError):
         super().__init__(message)
         self.tier = tier
         self.model = model
+        self.host = host
         self.status_code = status_code
         self.signature = signature
         self.detail = detail
+
+
+class LLMBalanceError(LLMAccountError):
+    """The provider account is out of funds/credit (e.g. Novita's 403 NOT_ENOUGH_BALANCE)."""
+
+
+class LLMAuthError(LLMAccountError):
+    """The provider refused the API key: a 401, or a 403 whose body says so
+    (e.g. Novita's FAILED_TO_AUTH; decision D24, issue #94)."""
 
 
 class LLMClient:
@@ -209,6 +257,13 @@ class LLMClient:
         """Identify this client in error messages: which of the (up to 3) LLMClient
         instances — cloud, local MLX, newsletter — a failure came from."""
         return f"tier={self.tier or '-'} model={self.model} url={self.base_url}"
+
+    def _host(self) -> str | None:
+        """The endpoint's host name alone: no path, port or embedded credentials."""
+        try:
+            return urlsplit(self.base_url).hostname
+        except ValueError:
+            return None
 
     def _is_glm_model(self) -> bool:
         """Check if model uses GLM-style reasoning_content instead of inline think tags."""
@@ -292,11 +347,13 @@ class LLMClient:
                 out of funds (402, or a 400/403 whose body carries a balance
                 signature) — account-wide; the function whose provider this is
                 halts (D5 scope, D19) rather than giving up per-thread.
+            LLMAuthError: If the provider refused the API key (401, or a 403
+                whose body says so) — account-wide, halts like the above (D24).
             LLMContentError: If the response carries no usable answer — empty/
                 missing content, or finish_reason "length" (answer truncated at
                 the max_tokens budget) — request-specific, a strike candidate.
             RuntimeError: If the LLM returns any other non-200 response
-                (400/401/403/404/422… without a balance signature) —
+                (400/403/404/422… that is none of the above) —
                 request-specific, a strike candidate.
         """
         headers = self._headers()
@@ -356,9 +413,22 @@ class LLMClient:
                     f"[{self._provider()}]: {resp_body}",
                     tier=self.tier,
                     model=self.model,
+                    host=self._host(),
                     status_code=response.status_code,
                     detail=resp_body,
                     signature=signature_match.group(0) if signature_match else None,
+                )
+            if response.status_code == 401 or (
+                response.status_code == 403 and _says_key_refused(response)
+            ):
+                raise LLMAuthError(
+                    f"LLM provider refused the API key — status {response.status_code} "
+                    f"[{self._provider()}]: {resp_body}",
+                    tier=self.tier,
+                    model=self.model,
+                    host=self._host(),
+                    status_code=response.status_code,
+                    detail=resp_body,
                 )
             if response.status_code == 429 or response.status_code >= 500:
                 # Provider-shaped (decision D5): an exhausted 429 (retry.py already
@@ -367,8 +437,9 @@ class LLMClient:
                 # thread's blame, so never a strike candidate. The daemon defers
                 # and retries next cycle, never gives up. A fault that singles out
                 # ONE thread while siblings succeed gets loud through the
-                # masquerade escalation; a provider-wide one stays at the
-                # per-thread WARNING plus `Processed 0/N threads`.
+                # masquerade escalation; a provider-wide one shows as the
+                # per-thread WARNING plus `Processed 0/N threads`, and as the
+                # held-mail push once it has lasted for hours (D24).
                 raise LLMUnavailableError(
                     f"LLM endpoint unavailable — status {response.status_code} "
                     f"[{self._provider()}]: {resp_body}",

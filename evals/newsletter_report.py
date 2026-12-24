@@ -29,7 +29,13 @@ from evals.report import (
     format_per_class_table,
     format_table_row,
 )
-from newsletter import _VALID_THEMES, THEME_GRADE_RANK, classify_theme_line
+from newsletter import (
+    _VALID_THEMES,
+    THEME_GRADE_RANK,
+    classify_theme_line,
+    contradicting_quality_grades,
+    contradicting_theme_grades,
+)
 
 TIERS = ["excellent", "good", "fair", "poor"]
 DIMENSIONS = ["simple", "concrete", "personal", "dynamic"]
@@ -248,6 +254,7 @@ def compute_all_metrics(
         # Secondary: whether the theme was detected at all (Present or Emphasized).
         "themes_detection": compute_multilabel_metrics(story_results, THEMES, positive="detection"),
         "theme_anomalies": theme_parse_anomalies(story_results),
+        "contradicting_replies": contradicting_replies(story_results),
         "extraction": compute_extraction_metrics(
             extraction_results or [], threshold=match_threshold
         ),
@@ -652,6 +659,17 @@ def theme_parse_anomalies(results: list[StoryPrediction]) -> list[dict]:
     return anomalies
 
 
+def contradicting_replies(results: list[StoryPrediction]) -> dict[str, list[str]]:
+    """Story ids whose reply gives one name two answer lines with different grades,
+    per kind of reply. The parser takes the last one (issue #91); in a file written
+    before that change the stored prediction may come from another line."""
+    rows = [r for r in results if r.error is None]
+    return {
+        "quality": [r.story_id for r in rows if contradicting_quality_grades(r.scores_raw or "")],
+        "theme": [r.story_id for r in rows if contradicting_theme_grades(r.themes_raw or "")],
+    }
+
+
 # --- Loading ---
 
 def load_results(
@@ -809,6 +827,13 @@ def _format_theme_table(themes: dict) -> str:
     return "\n".join(lines)
 
 
+def _print_contradicting(metrics: dict, kind: str) -> None:
+    ids = metrics.get("contradicting_replies", {}).get(kind)
+    if ids:
+        print(f"  Contradicting {kind} answer lines: {plural(len(ids), 'story', 'stories')} "
+              f"({', '.join(ids)})")
+
+
 def print_report(
     meta: NewsletterRunMeta,
     metrics: dict,
@@ -865,6 +890,7 @@ def print_report(
         print(_format_dim_table(
             metrics["dimension_mae"], metrics["dimension_exact"],
         ))
+        _print_contradicting(metrics, "quality")
 
         themes = metrics["themes"]
         print("\n--- Themes (Emphasized — what gets labeled) ---")
@@ -878,6 +904,7 @@ def print_report(
         if anomalies:
             print(f"  Parse anomalies: {plural(len(anomalies), 'story', 'stories')} "
                   f"(invalid/unparseable theme output; --verbose shows raw)")
+        _print_contradicting(metrics, "theme")
         print()
         print(_format_theme_table(themes))
 

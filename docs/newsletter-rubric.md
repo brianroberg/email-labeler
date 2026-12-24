@@ -57,7 +57,7 @@ output is ever shown to staff directly.
   lands in good/excellent, and the shortlist is read by a person.
 - **When torn, grade down and say why — Decided 2026-09-09.** A lower grade with a stated reason is
   coachable; an inflated grade is invisible as an error. Themes already resolve every undecidable path to
-  no label (D14), which is the same rule.
+  no label (D14), which is the same rule. How the prompts state it: §8, 2026-11-05.
 
 ## 2. Extraction — what is a story
 
@@ -207,3 +207,32 @@ peer trainer reading cold (§1 audience).
   shortlist filter, rationale, example/test instruments, scarcity ruling, golden-set procedure (Brian's
   rulings of 2026-09-09); §2–§5 transcribed from the prompts, D14/D15/D20 and commit history with
   provenance.
+- **2026-11-05** — the grade-down rule (§1) is written into the grading prompts, on Brian's ruling of
+  that day that it ships before it can be measured (§7: the golden set is too small to show its effect).
+  - **Decided 2026-11-05.** Quality prompt: between any two grades, the lower. Theme prompt: between
+    PRESENT and EMPHASIZED, PRESENT.
+  - **Implicit (what the theme prompt does, not ruled on).** The theme prompt does not apply the rule
+    between ABSENT and PRESENT; that boundary is left to "Do not force a match". The reason given in
+    review: ABSENT is stored by omission, so a torn-down PRESENT would leave nothing in the record's
+    `themes` for a theme the story touched (the model's reasoning text would still mention it). §1
+    states the rule without this exception, so it needs Brian's ruling either way.
+  - The prompts ask for the why inside the `<think>` reasoning rather than among the answer lines,
+    because the parsers of that day read a grade wherever they found one (changed 2026-12-23, below).
+    That is a request to the model, not a guarantee. It stands in for §6 (one reason sentence per grade, stored with the grade), which is
+    still pending; implementing §6 replaces this wording. The rationale sentence of §1 is for readers
+    of this rubric and is not in the prompts.
+  - It takes effect at the first daemon deploy after the change is merged, not on this date. Assessment
+    records do not carry a prompt identity, so grades from before and after are told apart by a record's
+    timestamp against that deploy date: note the date here when it is deployed.
+  - `prompt_hash` changes with it, so eval runs from before and after are not prompt-comparable. The
+    `config.toml` line references in §2–§5 stay as recorded at `f7245f9`.
+- **2026-12-23** — which line of a reply the parsers read (issue #91; no prompt and no grade meaning
+  changes). A grade counts on an answer line, which begins with the dimension or theme name, and the
+  last answer line for a name wins, ABSENT included.
+  - **Not ruled on:** what to do with a reply that gives one name two answer lines with different
+    grades. Taking the last is a placeholder. The daemon logs a warning and the eval counts such
+    replies, and Brian decides at the first real one (agreed 2026-11-05). The daemon's warning gives
+    the grades in order and the start of the story, not the reply; an eval results file keeps the reply.
+    The alternative is to refuse the grade, which costs the story its scores.
+  - `prompt_hash` does not change with it, so eval runs from before and after look comparable and are
+    not: re-run the earlier one first (`evals/README-technical.md`, "Newsletter shared cache").

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from llm_client import LLMBalanceError
+from llm_client import LLMAuthError, LLMBalanceError
 from notify import HaltNotifier, format_downtime, halt_message, resume_message
 
 URL = "https://ntfy.example.test/labeler-alerts"
@@ -224,6 +224,45 @@ class TestMessages:
             "email triage", None, tripped_wall=None, probe_interval=3600
         )
         assert "Halted at: unknown." in body
+
+
+class TestRefusedKeyMessage:
+    """The push for a refused key (D24, issue #94): which function stopped,
+    which provider refused the key, and what to do about it."""
+
+    def _message(self, function="email triage"):
+        fault = LLMAuthError(
+            "LLM provider refused the API key — status 401 [...]: sk-leaky",
+            tier="cloud", model="zai-org/glm-5", host="api.cloud.example.com",
+            status_code=401, detail='{"message":"bad key sk-leaky","echo":"Subject: hello"}',
+        )
+        return halt_message(function, fault, tripped_wall=0.0, probe_interval=3600)
+
+    def test_names_function_provider_and_remedy(self):
+        title, body = self._message()
+        assert title == "email-labeler halted: email triage"
+        assert "refused the API key" in body
+        assert "api.cloud.example.com" in body
+        assert "zai-org/glm-5" in body
+        assert "401" in body
+        assert "replace the key in the container's environment" in body.lower()
+        assert "recreate the email-labeler container" in body
+        assert "3600" in body
+
+    def test_does_not_talk_about_funds(self):
+        _title, body = self._message()
+        assert "funds" not in body
+
+    def test_carries_neither_key_nor_provider_body(self):
+        text = "\n".join(self._message())
+        assert "sk-leaky" not in text
+        assert "hello" not in text
+
+    def test_a_balance_halt_still_says_add_funds(self):
+        fault = LLMBalanceError("x", tier="cloud", model="m", status_code=402, host="h.example.com")
+        _title, body = halt_message("email triage", fault, tripped_wall=0.0, probe_interval=60)
+        assert "add funds" in body
+        assert "h.example.com" in body
 
 
 class TestDowntimeRendering:

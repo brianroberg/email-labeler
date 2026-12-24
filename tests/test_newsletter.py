@@ -7,7 +7,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 import newsletter
-from llm_client import LLMBalanceError, LLMContentError, LLMUnavailableError
+from llm_client import (
+    LLMAuthError,
+    LLMBalanceError,
+    LLMClient,
+    LLMContentError,
+    LLMUnavailableError,
+)
 from newsletter import (
     NewsletterClassifier,
     NewsletterTier,
@@ -15,6 +21,7 @@ from newsletter import (
     aggregate_theme_grades,
     classify_theme_line,
     compute_tier,
+    contradicting_quality_grades,
     count_records,
     covering_mount,
     is_newsletter,
@@ -303,6 +310,109 @@ class TestClassifyThemeLine:
                 assert stored == {}, f"{line!r} flagged but parse stored {stored}"
 
 
+ANSWER = "SIMPLE: OK\nCONCRETE: OK\nPERSONAL: GOOD\nDYNAMIC: POOR"
+ANSWER_SCORES = {"simple": 2, "concrete": 2, "personal": 3, "dynamic": 1}
+THEME_ANSWER = (
+    "SCRIPTURE: PRESENT\nCHRISTLIKENESS: ABSENT\nCHURCH: ABSENT\n"
+    "VOCATION_FAMILY: ABSENT\nDISCIPLE_MAKING: PRESENT"
+)
+THEME_ANSWER_GRADES = {"scripture": "present", "disciple_making": "present"}
+
+
+class TestGradesComeFromAnswerLines:
+    """Issue #91: a grade the model only mentions is not the grade it gives.
+
+    The replies go through the think-stripping production applies first."""
+
+    @pytest.mark.parametrize("reply", [
+        "<think>My first instinct was SIMPLE: GOOD but no.</think>\n" + ANSWER,
+        "My first instinct was SIMPLE: GOOD but there is a tangent.\n\n" + ANSWER,
+        "<think>My first instinct was SIMPLE: GOOD but there is a tangent.\n\n" + ANSWER,
+        "SIMPLE: Good focus, though there is a tangent.\n\n" + ANSWER,
+        ANSWER + "\nI was torn on SIMPLE: GOOD but graded down.",
+    ], ids=["closed-think", "no-tags", "unclosed-think", "reasoning-line", "remark-after"])
+    def test_quality(self, reply):
+        assert parse_quality_scores(LLMClient._strip_thinking(reply)) == ANSWER_SCORES
+
+    def test_a_sentence_naming_all_four_grades_is_not_an_answer(self):
+        assert parse_quality_scores(
+            "I would say SIMPLE: GOOD and CONCRETE: GOOD, also PERSONAL: OK "
+            "while DYNAMIC: POOR overall."
+        ) is None
+
+    @pytest.mark.parametrize("reply", [
+        THEME_ANSWER + "\nI was torn on DISCIPLE_MAKING: EMPHASIZED but graded down.",
+        "At first CHURCH: EMPHASIZED was tempting.\n" + THEME_ANSWER,
+        "CHURCH: EMPHASIZED\nOn reflection that is only a passing mention.\n" + THEME_ANSWER,
+        "DISCIPLE_MAKING: Emphasized, or so it seems.\n" + THEME_ANSWER,
+    ], ids=["remark-after", "mention-before", "absent-clears", "reasoning-line"])
+    def test_themes(self, reply):
+        assert parse_themes(LLMClient._strip_thinking(reply)) == THEME_ANSWER_GRADES
+
+    @pytest.mark.parametrize("shape", [
+        "{0}: {1}", "- {0}: {1}", "* {0}: {1}", "1. {0}: {1}", "2) {0}: {1}", "> {0}: {1}",
+        "**{0}: {1}**", "**{0}**: {1}", "**{0}:** {1}", "{0}: **{1}**", "- **{0}:** {1}",
+        "1. **{0}**: {1} - because", "### {0}: {1}", "`{0}: {1}`", "__{0}__: {1}",
+        "`{0}`: {1}", "{0}: `{1}`", "+ {0}: {1}", "12. {0}: {1}",
+        "• {0}: {1}", "– {0}: {1}", "— {0}: {1}", "· {0}: {1}", "● {0}: {1}", "→ {0}: {1}",
+        "✅ {0}: {1}", "(1) {0}: {1}", "| {0}: {1} |", "\ufeff{0}: {1}", "\u200b{0}: {1}",
+        "1\ufe0f\u20e3 {0}: {1}", "- [x] {0}: {1}", "- [X] **{0}**: {1}",
+    ])
+    def test_an_answer_line_may_carry_a_list_marker_or_emphasis(self, shape):
+        quality = [("SIMPLE", "OK"), ("CONCRETE", "OK"), ("PERSONAL", "GOOD"), ("DYNAMIC", "POOR")]
+        reply = "\n".join(shape.format(*pair) for pair in quality)
+        assert parse_quality_scores(reply) == ANSWER_SCORES
+        themes = [("VOCATION_FAMILY", "EMPHASIZED"), ("CHURCH", "ABSENT")]
+        reply = "\n".join(shape.format(*pair) for pair in themes)
+        assert parse_themes(reply) == {"vocation_family": "emphasized"}
+
+    @pytest.mark.parametrize("remark", [
+        '"SIMPLE: GOOD" would overstate it.', "“SIMPLE: GOOD” would overstate it.",
+        "(SIMPLE: GOOD crossed my mind.)", "...SIMPLE: GOOD", "…SIMPLE: GOOD",
+        "~~SIMPLE: GOOD~~", "[SIMPLE: GOOD]", *(f"{mark}SIMPLE: GOOD" for mark in "'”„‘’«»{<"),
+    ])
+    def test_a_quoted_or_bracketed_mention_is_not_an_answer_line(self, remark):
+        assert parse_quality_scores(ANSWER + "\n" + remark) == ANSWER_SCORES
+
+    @pytest.mark.parametrize("tag", [
+        "</think>", "</<think>>", "</thinking>", "</THINK>", "</think >",
+    ])
+    def test_an_answer_that_follows_a_stray_closing_tag_counts(self, tag):
+        """A chat template that opens the reasoning itself leaves only the closing tag."""
+        assert parse_quality_scores(
+            f"Torn on SIMPLE: GOOD, so the lower one.{tag}" + ANSWER
+        ) == ANSWER_SCORES
+        assert parse_themes(f"CHURCH: EMPHASIZED?{tag}" + THEME_ANSWER) == THEME_ANSWER_GRADES
+        # What stands before the tag is reasoning.
+        assert parse_quality_scores(ANSWER + tag) is None
+
+    def test_of_a_list_of_check_boxes_the_ticked_one_is_the_answer(self):
+        boxes = "- [ ] SIMPLE: POOR\n- [x] SIMPLE: OK\n- [ ] SIMPLE: GOOD\n"
+        reply = boxes + ANSWER.partition("\n")[2]
+        assert parse_quality_scores(reply) == ANSWER_SCORES
+        assert contradicting_quality_grades(reply) == {}
+
+    def test_what_follows_an_opening_tag_is_reasoning(self):
+        assert parse_quality_scores("<think>SIMPLE: GOOD\n" + ANSWER.partition("\n")[2]) is None
+
+    def test_theme_names_and_grades_are_read_in_any_case(self):
+        assert parse_themes("church: emphasized\nDisciple_Making: Present") == {
+            "church": "emphasized", "disciple_making": "present",
+        }
+
+    def test_a_line_without_a_readable_grade_does_not_undo_the_answer(self):
+        assert parse_quality_scores(
+            ANSWER + "\nSIMPLE: the lower grade, because of the tangent."
+        ) == ANSWER_SCORES
+
+    @pytest.mark.parametrize("line", [
+        "I was torn on DISCIPLE_MAKING: EMPHASIZED but graded down.",
+        "DISCIPLE-MAKING: EMPHASIZED",
+    ])
+    def test_a_line_the_parser_skips_is_flagged_for_the_eval(self, line):
+        assert classify_theme_line(line) == ("anomalous", None, None)
+
+
 class TestComputeTier:
     # Poor/OK/Good -> 1/2/3; tier = mean of the 4 dimensions, banded (issue #53):
     #   excellent >= 2.75, good >= 2.25, fair >= 1.75, poor < 1.75.
@@ -460,6 +570,72 @@ class TestClassifyThemes:
         mock_cloud_llm.complete.return_value = ("NONE", "")
         themes, cot = await nl_classifier.classify_themes("Story text")
         assert themes == {}
+
+
+class TestContradictingAnswerLines:
+    """Issue #91: one name with two answer lines of different grades. The last is
+    used until Brian rules on it, and the log says that it happened."""
+
+    @staticmethod
+    def _warnings(caplog):
+        return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+    async def test_quality_reply_is_logged_once(self, nl_classifier, mock_cloud_llm, caplog):
+        mock_cloud_llm.complete.return_value = (
+            "SIMPLE: OK\nSIMPLE: GOOD\nDYNAMIC: OK\nOn reflection:\n" + ANSWER, "",
+        )
+        scores, _cot = await nl_classifier.assess_quality("Alpha went first " + "x" * 80)
+        assert scores == ANSWER_SCORES
+        [message] = self._warnings(caplog)
+        assert "simple OK, GOOD, OK" in message and "dynamic OK, POOR" in message
+        assert "for story: Alpha went first" in message and "x" * 60 not in message
+
+    async def test_the_log_does_not_say_a_grade_counted_when_none_did(
+        self, nl_classifier, mock_cloud_llm, caplog
+    ):
+        mock_cloud_llm.complete.return_value = ("SIMPLE: GOOD\nSIMPLE: OK\nCONCRETE: OK", "")
+        scores, _cot = await nl_classifier.assess_quality("Story text")
+        assert scores is None
+        [message] = self._warnings(caplog)
+        assert "simple GOOD, OK" in message and "counts" not in message
+
+    async def test_a_story_whose_quality_reply_is_unreadable_is_logged(
+        self, nl_classifier, mock_cloud_llm, caplog
+    ):
+        """It can lower the newsletter's tier, which comes from its best story."""
+        mock_cloud_llm.complete.side_effect = [
+            ("STORY: Alpha went first " + "x" * 80 + "\n\nSTORY: Bravo came next", ""),
+            ("SIMPLE: GOOD, CONCRETE: GOOD, PERSONAL: GOOD, DYNAMIC: GOOD", ""), (THEME_ANSWER, ""),
+            (ANSWER, ""), (THEME_ANSWER, ""),
+        ]
+        results = await nl_classifier.classify_newsletter("body")
+        assert [r.scores for r in results] == [None, ANSWER_SCORES]
+        [message] = self._warnings(caplog)
+        assert "without scores" in message and "Alpha went first" in message
+        assert "x" * 60 not in message
+
+    async def test_theme_reply_is_logged_once(self, nl_classifier, mock_cloud_llm, caplog):
+        mock_cloud_llm.complete.return_value = ("CHURCH: EMPHASIZED\n" + THEME_ANSWER, "")
+        themes, _cot = await nl_classifier.classify_themes("Story text")
+        assert themes == THEME_ANSWER_GRADES
+        [message] = self._warnings(caplog)
+        assert "theme answer lines, the last one counts (church EMPHASIZED, ABSENT)" in message
+
+    async def test_the_same_answer_twice_is_no_contradiction(
+        self, nl_classifier, mock_cloud_llm, caplog
+    ):
+        mock_cloud_llm.complete.return_value = (ANSWER + "\n\n" + ANSWER, "")
+        await nl_classifier.assess_quality("Story text")
+        mock_cloud_llm.complete.return_value = (THEME_ANSWER + "\n" + THEME_ANSWER, "")
+        await nl_classifier.classify_themes("Story text")
+        assert self._warnings(caplog) == []
+
+    async def test_a_grade_mentioned_in_a_sentence_is_no_contradiction(
+        self, nl_classifier, mock_cloud_llm, caplog
+    ):
+        mock_cloud_llm.complete.return_value = ("Torn on SIMPLE: GOOD.\n" + ANSWER, "")
+        await nl_classifier.assess_quality("Story text")
+        assert self._warnings(caplog) == []
 
 
 class TestClassifyNewsletter:
@@ -649,6 +825,21 @@ class TestClassifyNewsletterTransientOutage:
             LLMBalanceError("provider out of funds"),                      # classify_themes
         ]
         with pytest.raises(LLMBalanceError):
+            await nl_classifier.classify_newsletter("body")
+
+    @pytest.mark.parametrize("answered", [1, 2])
+    async def test_a_refused_key_mid_grading_propagates(
+        self, nl_classifier, mock_cloud_llm, answered
+    ):
+        """A key revoked between two calls of one grading (issue #94) must stop the
+        grading: swallowed per story, it would commit a newsletter graded on the
+        stories that happened to come first."""
+        replies = [
+            ("STORY: Content\n\nSTORY: Sibling content", ""),
+            ("SIMPLE: OK\nCONCRETE: OK\nPERSONAL: OK\nDYNAMIC: OK", ""),
+        ]
+        mock_cloud_llm.complete.side_effect = replies[:answered] + [LLMAuthError("refused")] * 4
+        with pytest.raises(LLMAuthError):
             await nl_classifier.classify_newsletter("body")
 
     async def test_non_transient_quality_error_stays_isolated(self, nl_classifier, mock_cloud_llm):
