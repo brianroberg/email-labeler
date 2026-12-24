@@ -30,9 +30,10 @@ email-labeler/
 │   ├── run_eval.py     Replay golden set through real classifier
 │   ├── report.py       Metrics: accuracy, confusion matrix, P/R/F1, privacy
 │   ├── compare.py      Local model vs a Claude model side by side (issue #92)
-│   ├── newsletter_schemas.py  Newsletter golden-set and result dataclasses
+│   ├── newsletter_schemas.py  Newsletter golden-set and result dataclasses; the story-label record and its log file
 │   ├── newsletter_harvest.py  Pull candidate newsletters → golden set (unlabeled)
 │   ├── newsletter_label.py    Hand-label story quality scores and themes
+│   ├── newsletter_grade.py    Grade ready-made stories into the append-only story-label log
 │   ├── newsletter_run.py      Replay golden stories through the newsletter classifier
 │   ├── newsletter_report.py   Newsletter tier/dimension/theme/extraction metrics
 │   └── results/        Timestamped result files from evaluation runs
@@ -196,6 +197,12 @@ to the newsletter function) and `output_file` (the assessment JSONL sink);
 `temperature` / `timeout` — values and sizing rationale in config.toml
 (authoritative; the budget/timeout comments there are deliberate issue-#64
 calibration).
+
+`[newsletter.rubric]` holds the rubric wording the grading labeler
+(`evals.newsletter_grade`) shows beside a story: `grades`, `dimensions`,
+`theme_grades` and `themes`. The daemon does not read it. Each string is the
+same text the matching `[newsletter.prompts.*]` system prompt gives the model,
+and a test fails when the two differ, so a rubric edit is made in both places.
 
 **`output_file` is relative to the process working directory** and the daemon
 `mkdir`s it silently if missing. In Docker (`WORKDIR /app`) that means
@@ -611,11 +618,12 @@ Conventions shared by every TUI:
 | `test_eval_harvest.py` | `evals/harvest.py` | Ground truth inference from labels, deduplication and pre-fetch skip of known threads, Gmail query building (`--label`/`--gmail-label` resolution, quoting, ordering, validation), append-only writes, `main()` wiring |
 | `test_eval_report.py` | `evals/report.py` | Confusion matrix, precision/recall/F1, accuracy, privacy violation metrics |
 | `test_eval_compare.py` | `evals/compare.py` | Claude adapter over the real SDK on a mock transport (request shape: effort, no temperature/thinking/fallbacks; `max_tokens`/refusal/reasoning-only replies raise `LLMContentError` tagged by kind, the refusal's `stop_details.category` included; timeouts tagged; an exhausted 429/5xx, a connection failure or a connect timeout tagged as an outage; usage totals; early stop once refusals dominate), client built from the given key alone with `ANTHROPIC_*` set, 429/529 retried, key intake (owner-only file or hidden prompt, not env or argv; a prompt that cannot hide the key is refused before the read), price table and cost, prompt capture and estimate, plan text (counts, cost with price date, the real-mail statement, arm A's destination host and D4 stand-in, each arm's settings as sent and one run, unreachable local model), typed-yes gate, report (each arm's settings as sent, errors scored as misses by expected label, threads either arm lost to an outage scored for neither, errors by kind, refusal-dominated banner, cost-ordered error classes, latency, cost, no content), orchestration order (dry run, refusals before any Anthropic call, arm B skipped when arm A produced nothing, threads arm A lost to an outage not sent and scored for neither arm), key absent from output, SDK debug logging held off at the entry point, CLI flags |
-| `test_eval_newsletter_schemas.py` | `evals/newsletter_schemas.py` | Golden-set/result dataclass round-trips, missing-key tolerance |
+| `test_eval_newsletter_schemas.py` | `evals/newsletter_schemas.py` | Golden-set/result dataclass round-trips, missing-key tolerance; `StoryLabel` validation (status, all four dimensions when graded, known theme names, miscut reason, no grades on a miscut story) and its conversion to a golden story |
 | `test_eval_newsletter_harvest.py` | `evals/newsletter_harvest.py` | Newsletter filtering, body build, dedup, no ground-truth inference |
+| `test_eval_newsletter_grade.py` | `evals/newsletter_grade.py` | Story key (whitespace-insensitive), label log (append without rewriting, trailing-newline repair, located errors), newest-label-wins across merged logs, queue building (curated threads and labeled stories left out, nothing the model said carried along, stable order, recuts linked to the miscut story they replace), miscut bucket, `[newsletter.rubric]` loading, and the shipped rubric strings appearing verbatim in the grading prompts; card logic (nine answers in order, rest-absent, torn flags, back, graded and miscut labels, reopening a labeled story); Pilot tests of the screen (grading writes one label and advances, scroll while grading, torn asks why, note typing does not answer, miscut with reason, skip, back into the previous story, unsaveable label keeps the story, nothing the model said is shown); CLI (missing assessments file, empty queue, curated threads left out, `--miscut` listing) |
 | `test_eval_newsletter_label.py` | `evals/newsletter_label.py` | Story curation + per-story scoring/theme pure functions, tier derivation, undo + Pilot UI tests (seed guard, undo stack, delete/label flows, selection, skip-through, autosave) |
-| `test_eval_newsletter_run.py` | `evals/newsletter_run.py` | `prompt_hash`, cache reuse, extraction vs quality/theme modes, run-summary counts of failed, skipped and self-contradicting replies |
-| `test_eval_newsletter_report.py` | `evals/newsletter_report.py` | `match_stories`, tier/dimension/theme metrics, parse anomalies and self-contradicting replies, comparison deltas |
+| `test_eval_newsletter_run.py` | `evals/newsletter_run.py` | `prompt_hash`, cache reuse, extraction vs quality/theme modes; story-label log as extra ground truth (graded only, newest label per story, curated threads left out, never extraction truth, `source` on each row, counts in the run metadata); run-summary counts of failed, skipped and self-contradicting replies |
+| `test_eval_newsletter_report.py` | `evals/newsletter_report.py` | `match_stories`, tier/dimension/theme metrics, parse anomalies and self-contradicting replies, comparison deltas; grading direction (too-high / too-low rates and signed error per dimension, theme direction with the wrong-EMPHASIZED confusions, `N/A` for empty cells, both shown in the single-run report and in `--compare`); story count split by source in the header |
 | `test_newsletter_review.py` | `newsletter_review/tui.py` | Pure helpers (loading, per-thread dedup, filtering, formatting, source line, migrated-record note) + Pilot UI tests (navigation, drill-down, tier/theme/sender filters, source header, quit) |
 | `test_migrate_assessments.py` | `scripts/migrate_assessments.py` | Old-scheme detection, theme/score conversion, tier preservation, `schema_version` stamped on converted records only, atomic in-place rewrite + abort-on-malformed, round-trip through `load_assessments` |
 
