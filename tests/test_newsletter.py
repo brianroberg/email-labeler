@@ -540,6 +540,48 @@ class TestClassifyThemes:
         assert themes == {}
 
 
+class TestContradictingAnswerLines:
+    """Issue #91: one name with two answer lines of different grades. The last is
+    used until Brian rules on it, and the log says that it happened."""
+
+    @staticmethod
+    def _warnings(caplog):
+        return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+    async def test_quality_reply_is_logged_once(self, nl_classifier, mock_cloud_llm, caplog):
+        mock_cloud_llm.complete.return_value = (
+            "SIMPLE: GOOD\nDYNAMIC: OK\nOn reflection:\n" + ANSWER, "",
+        )
+        scores, _cot = await nl_classifier.assess_quality("Story text " + "x" * 80)
+        assert scores == ANSWER_SCORES
+        [message] = self._warnings(caplog)
+        assert "simple GOOD, OK" in message and "dynamic OK, POOR" in message
+        assert "Story text" in message and "x" * 60 not in message
+
+    async def test_theme_reply_is_logged_once(self, nl_classifier, mock_cloud_llm, caplog):
+        mock_cloud_llm.complete.return_value = ("CHURCH: EMPHASIZED\n" + THEME_ANSWER, "")
+        themes, _cot = await nl_classifier.classify_themes("Story text")
+        assert themes == THEME_ANSWER_GRADES
+        [message] = self._warnings(caplog)
+        assert "church EMPHASIZED, ABSENT" in message
+
+    async def test_the_same_answer_twice_is_no_contradiction(
+        self, nl_classifier, mock_cloud_llm, caplog
+    ):
+        mock_cloud_llm.complete.return_value = (ANSWER + "\n\n" + ANSWER, "")
+        await nl_classifier.assess_quality("Story text")
+        mock_cloud_llm.complete.return_value = (THEME_ANSWER + "\n" + THEME_ANSWER, "")
+        await nl_classifier.classify_themes("Story text")
+        assert self._warnings(caplog) == []
+
+    async def test_a_grade_mentioned_in_a_sentence_is_no_contradiction(
+        self, nl_classifier, mock_cloud_llm, caplog
+    ):
+        mock_cloud_llm.complete.return_value = ("Torn on SIMPLE: GOOD.\n" + ANSWER, "")
+        await nl_classifier.assess_quality("Story text")
+        assert self._warnings(caplog) == []
+
+
 class TestClassifyNewsletter:
     async def test_full_pipeline(self, nl_classifier, mock_cloud_llm):
         """Full pipeline: extract 1 story, score it, tag themes."""

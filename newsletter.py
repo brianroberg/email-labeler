@@ -222,6 +222,35 @@ def _theme_answers(raw: str) -> list[tuple[str, str]]:
     return [(name, grade) for kind, name, grade in classified if kind == "theme"]
 
 
+def contradicting_quality_grades(raw: str) -> dict[str, list[str]]:
+    """Dimensions whose answer lines disagree, each with its grades in reply order."""
+    return _contradictions(_quality_answers(raw))
+
+
+def contradicting_theme_grades(raw: str) -> dict[str, list[str]]:
+    """Themes whose answer lines disagree, each with its grades in reply order."""
+    return _contradictions([(name, grade.upper()) for name, grade in _theme_answers(raw)])
+
+
+def _contradictions(answers: list[tuple[str, str]]) -> dict[str, list[str]]:
+    by_name: dict[str, list[str]] = {}
+    for name, grade in answers:
+        by_name.setdefault(name, []).append(grade)
+    return {name: grades for name, grades in by_name.items() if len(set(grades)) > 1}
+
+
+def _warn_of_contradictions(kind: str, contradictions: dict[str, list[str]], text: str) -> None:
+    """Make a reply that contradicts itself visible. Using the last line is a
+    placeholder until one has been seen and ruled on (issue #91)."""
+    if contradictions:
+        log.warning(
+            "Contradicting %s answer lines, the last one counts (%s) for story: %s",
+            kind,
+            "; ".join(f"{name} {', '.join(grades)}" for name, grades in contradictions.items()),
+            text[:60],
+        )
+
+
 def compute_tier(scores: dict[str, int]) -> NewsletterTier:
     """Derive quality tier from the 3-value dimension scores.
 
@@ -587,6 +616,7 @@ class NewsletterClassifier:
             include_thinking=True,
         )
         scores = parse_quality_scores(raw)
+        _warn_of_contradictions("quality", contradicting_quality_grades(raw), text)
         return scores, cot
 
     async def classify_themes(self, text: str) -> tuple[dict[str, str], str]:
@@ -597,6 +627,7 @@ class NewsletterClassifier:
             user_content,
             include_thinking=True,
         )
+        _warn_of_contradictions("theme", contradicting_theme_grades(raw), text)
         return parse_themes(raw), cot
 
     async def classify_newsletter(
