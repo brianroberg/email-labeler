@@ -64,7 +64,7 @@ _THEME_GRADE_TOKENS = {"ABSENT": "absent", "PRESENT": "present", "EMPHASIZED": "
 # rejected as a grade.
 _MARKER = r"""(?:_|[^\w"'“”„‘’«»(\[{<~.…])"""
 _ANSWER_LINE_RE = re.compile(
-    rf"{_MARKER}*(?:\(?\d+[.)]{_MARKER}*)?"
+    rf"{_MARKER}*(?:(?:\(?\d+[.)]|\d+\ufe0f?\u20e3|\[[xX]\]){_MARKER}*)?"
     r"([A-Za-z]+(?:_[A-Za-z]+)*)[\s*`_]*:[\s*`_]*([A-Za-z]+)"
 )
 

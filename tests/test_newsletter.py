@@ -21,6 +21,7 @@ from newsletter import (
     aggregate_theme_grades,
     classify_theme_line,
     compute_tier,
+    contradicting_quality_grades,
     count_records,
     covering_mount,
     is_newsletter,
@@ -355,6 +356,7 @@ class TestGradesComeFromAnswerLines:
         "`{0}`: {1}", "{0}: `{1}`", "+ {0}: {1}", "12. {0}: {1}",
         "• {0}: {1}", "– {0}: {1}", "— {0}: {1}", "· {0}: {1}", "● {0}: {1}", "→ {0}: {1}",
         "✅ {0}: {1}", "(1) {0}: {1}", "| {0}: {1} |", "\ufeff{0}: {1}", "\u200b{0}: {1}",
+        "1\ufe0f\u20e3 {0}: {1}", "- [x] {0}: {1}", "- [X] **{0}**: {1}",
     ])
     def test_an_answer_line_may_carry_a_list_marker_or_emphasis(self, shape):
         quality = [("SIMPLE", "OK"), ("CONCRETE", "OK"), ("PERSONAL", "GOOD"), ("DYNAMIC", "POOR")]
@@ -381,6 +383,12 @@ class TestGradesComeFromAnswerLines:
             f"Torn on SIMPLE: GOOD, so the lower one.{tag}" + ANSWER
         ) == ANSWER_SCORES
         assert parse_themes(f"CHURCH: EMPHASIZED?{tag}" + THEME_ANSWER) == THEME_ANSWER_GRADES
+
+    def test_of_a_list_of_check_boxes_the_ticked_one_is_the_answer(self):
+        boxes = "- [ ] SIMPLE: POOR\n- [x] SIMPLE: OK\n- [ ] SIMPLE: GOOD\n"
+        reply = boxes + ANSWER.partition("\n")[2]
+        assert parse_quality_scores(reply) == ANSWER_SCORES
+        assert contradicting_quality_grades(reply) == {}
 
     def test_what_follows_an_opening_tag_is_reasoning(self):
         assert parse_quality_scores("<think>SIMPLE: GOOD\n" + ANSWER.partition("\n")[2]) is None
