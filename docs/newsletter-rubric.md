@@ -217,8 +217,8 @@ peer trainer reading cold (§1 audience).
     `themes` for a theme the story touched (the model's reasoning text would still mention it). §1
     states the rule without this exception, so it needs Brian's ruling either way.
   - The prompts ask for the why inside the `<think>` reasoning rather than among the answer lines,
-    because the parsers read grade lines wherever they find them. That is a request to the model, not
-    a guarantee. It stands in for §6 (one reason sentence per grade, stored with the grade), which is
+    because the parsers of that day read a grade wherever they found one (changed 2026-12-23, below).
+    That is a request to the model, not a guarantee. It stands in for §6 (one reason sentence per grade, stored with the grade), which is
     still pending; implementing §6 replaces this wording. The rationale sentence of §1 is for readers
     of this rubric and is not in the prompts.
   - It takes effect at the first daemon deploy after the change is merged, not on this date. Assessment
@@ -226,3 +226,13 @@ peer trainer reading cold (§1 audience).
     timestamp against that deploy date: note the date here when it is deployed.
   - `prompt_hash` changes with it, so eval runs from before and after are not prompt-comparable. The
     `config.toml` line references in §2–§5 stay as recorded at `f7245f9`.
+- **2026-12-23** — which line of a reply the parsers read (issue #91; no prompt and no grade meaning
+  changes). A grade counts on an answer line, which begins with the dimension or theme name, and the
+  last answer line for a name wins, ABSENT included.
+  - **Not ruled on:** what to do with a reply that gives one name two answer lines with different
+    grades. Taking the last is a placeholder. The daemon logs a warning and the eval counts such
+    replies, and Brian decides at the first real one (agreed 2026-11-05). The daemon's warning gives
+    the grades in order and the start of the story, not the reply; an eval results file keeps the reply.
+    The alternative is to refuse the grade, which costs the story its scores.
+  - `prompt_hash` does not change with it, so eval runs from before and after look comparable and are
+    not: re-run the earlier one first (`evals/README-technical.md`, "Newsletter shared cache").
