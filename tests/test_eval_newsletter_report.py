@@ -537,6 +537,30 @@ class TestTierQualityNotAttempted:
         assert "Parse/Network Failures" not in out
 
 
+class TestContradictingReplies:
+    def _metrics(self):
+        quality = "SIMPLE: OK\nCONCRETE: OK\nPERSONAL: OK\nDYNAMIC: OK"
+        rows = [_pred(story_id=f"c:{i}", predicted_themes={}, predicted_scores={"simple": 2})
+                for i in range(4)]
+        rows[0].scores_raw = "SIMPLE: GOOD\n" + quality
+        rows[1].themes_raw = "CHURCH: EMPHASIZED\nCHURCH: ABSENT"
+        rows[2].scores_raw, rows[2].themes_raw = quality, "CHURCH: PRESENT"
+        return compute_all_metrics(rows)
+
+    def test_stories_are_listed_per_kind_of_reply(self):
+        """rows[3] has no stored replies, as in old files."""
+        assert self._metrics()["contradicting_replies"] == {"quality": ["c:0"], "theme": ["c:1"]}
+
+    def test_report_prints_the_counts_only_when_there_are_any(self, capsys):
+        metrics = self._metrics()
+        line = "Contradicting answer lines: 1 quality reply, 1 theme reply (c:0, c:1)"
+        print_report(_meta(), metrics)
+        assert line in capsys.readouterr().out
+        metrics["contradicting_replies"] = {"quality": [], "theme": []}
+        print_report(_meta(), metrics)
+        assert "Contradicting" not in capsys.readouterr().out
+
+
 class TestThemeParseAnomalies:
     def test_invalid_token_and_empty_parse_detected(self):
         # Graded NAME: GRADE format (issue #53).

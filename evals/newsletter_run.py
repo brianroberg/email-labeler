@@ -39,7 +39,13 @@ from evals.newsletter_schemas import (
     StoryPrediction,
 )
 from llm_client import LLMClient
-from newsletter import NewsletterClassifier, classify_theme_line, compute_tier
+from newsletter import (
+    NewsletterClassifier,
+    classify_theme_line,
+    compute_tier,
+    contradicting_quality_grades,
+    contradicting_theme_grades,
+)
 
 
 def load_golden_set(
@@ -523,6 +529,8 @@ def summarize_rows(rows: list) -> dict:
     - theme_near_miss_lines: {line: count} of non-blank lines parse_themes silently
       skipped (hyphenated/spaced name, misspelled grade) in an otherwise-parsed
       response — a parser gap that would otherwise read as a model miss (Finding 3)
+    - quality_contradictions / theme_contradictions: replies that give one name
+      two answer lines with different grades; the parser used the last (issue #91)
     """
     counts = {
         "rows": len(rows),
@@ -531,6 +539,8 @@ def summarize_rows(rows: list) -> dict:
         "theme_parse_failures": 0,
         "dropped_theme_tokens": {},
         "theme_near_miss_lines": {},
+        "quality_contradictions": 0,
+        "theme_contradictions": 0,
     }
     for r in rows:
         if getattr(r, "error", None):
@@ -539,8 +549,12 @@ def summarize_rows(rows: list) -> dict:
         scores_raw = getattr(r, "scores_raw", None)
         if scores_raw is not None and getattr(r, "predicted_scores", None) is None:
             counts["quality_parse_failures"] += 1
+        if contradicting_quality_grades(scores_raw or ""):
+            counts["quality_contradictions"] += 1
         themes_raw = getattr(r, "themes_raw", None)
         if themes_raw is not None:
+            if contradicting_theme_grades(themes_raw):
+                counts["theme_contradictions"] += 1
             is_garbage, dropped, near_miss = _theme_line_anomalies(themes_raw)
             if is_garbage:
                 counts["theme_parse_failures"] += 1
@@ -597,6 +611,11 @@ def format_run_summary(rows: list) -> str:
         problems.append(plural(counts["theme_parse_failures"], "theme parse failure"))
     if near_miss_total:
         problems.append(plural(near_miss_total, "theme near-miss", "theme near-misses"))
+    for kind in ("quality", "theme"):
+        if n := counts[f"{kind}_contradictions"]:
+            problems.append(plural(
+                n, f"self-contradicting {kind} reply", f"self-contradicting {kind} replies"
+            ))
     lines = [f"  Rows: {counts['rows']} ({', '.join(problems) if problems else 'no errors'})"]
     if counts["dropped_theme_tokens"]:
         detail = ", ".join(

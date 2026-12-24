@@ -441,6 +441,26 @@ class TestFormatRunSummary:
         base.update(kw)
         return StoryPrediction(**base)
 
+    def test_replies_with_contradicting_answer_lines_counted(self):
+        from evals.newsletter_run import format_run_summary, summarize_rows
+        quality = "SIMPLE: OK\nCONCRETE: OK\nPERSONAL: OK\nDYNAMIC: OK"
+        scores = {"simple": 2, "concrete": 2, "personal": 2, "dynamic": 2}
+        both = self._story_row(
+            scores_raw="SIMPLE: GOOD\nDYNAMIC: GOOD\n" + quality, predicted_scores=scores,
+            themes_raw="CHURCH: EMPHASIZED\nCHURCH: ABSENT", predicted_themes={},
+        )
+        repeated = self._story_row(
+            scores_raw=quality + "\n" + quality, predicted_scores=scores,
+            themes_raw="CHURCH: PRESENT\nCHURCH: PRESENT", predicted_themes={"church": "present"},
+        )
+        counts = summarize_rows([both, both, repeated])
+        assert counts["quality_contradictions"] == 2
+        assert counts["theme_contradictions"] == 2
+        summary = format_run_summary([both, repeated])
+        assert "1 self-contradicting quality reply" in summary
+        assert "1 self-contradicting theme reply" in summary
+        assert "contradicting" not in format_run_summary([repeated])
+
     def test_quality_parse_failure_counted(self):
         from evals.newsletter_run import format_run_summary
         rows = [self._story_row(scores_raw="garbage output", predicted_scores=None,

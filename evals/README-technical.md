@@ -439,7 +439,9 @@ Run output: the golden-set load prints a kept/unreviewed/excluded breakdown (wit
 actionable hints when nothing is evaluable); `[k/N]` progress lines print during
 evaluation; the end-of-run summary line is
 `Rows: N (X errors, Y quality parse failures, Z theme parse failures, W theme
-near-misses)` plus optional `Unrecognized theme labels dropped by the parser:`
+near-misses)`, followed when they occur by the numbers of self-contradicting
+quality and theme replies (one name, two answer lines with different grades; the
+parser uses the last, issue #91), plus optional `Unrecognized theme labels dropped by the parser:`
 and `Theme lines the parser skipped (near-misses):` detail lines; a
 `Chain-of-thought written to <path>.cot.jsonl` line appears when the sidecar is
 written; httpx request logging is quieted to WARNING. Missing/malformed config,
@@ -500,7 +502,8 @@ Single-run report output: the header shows `Golden set:`; the tier section
 pluralizes correctly and lists `Failed stories (quality parse/network): <ids>`;
 the themes section shows a `Parse anomalies: N` line when theme responses
 contained invalid tokens, near-miss lines the parser skipped, or unparseable
-output; the extraction section shows
+output, and a `Contradicting answer lines:` line with the numbers and story ids of
+quality and theme replies that contradict themselves; the extraction section shows
 `(<N> newsletters, <M> errors, match threshold <t>)` and renders even when every
 extraction call errored (count 0), listing the failed newsletters — extraction
 metrics carry `errors`/`error_threads` alongside the scored counts. Bad
