@@ -17,7 +17,7 @@ from enum import Enum
 from pathlib import Path
 
 from gmail_utils import get_header
-from llm_client import LLMBalanceError, LLMClient, LLMContentError, LLMUnavailableError
+from llm_client import LLMAccountError, LLMClient, LLMContentError, LLMUnavailableError
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 # of the per-story isolation handlers (to the daemon's cycle attribution, or to
 # the newsletter function's halt) instead of committing a permanently mis-graded
 # newsletter. Single-sourced so the quality and theme arms can't drift apart.
-_PIPELINE_WIDE_ERRORS = (LLMUnavailableError, LLMContentError, LLMBalanceError)
+_PIPELINE_WIDE_ERRORS = (LLMUnavailableError, LLMContentError, LLMAccountError)
 
 
 class NewsletterTier(Enum):
@@ -601,8 +601,8 @@ class NewsletterClassifier:
         propagates so the daemon retries the whole newsletter thread next cycle,
         rather than committing a permanently mis-graded newsletter (empty
         tier/themes) and marking it processed. Mirrors the email pipeline's
-        transient-outage guarantee. An out-of-funds provider (LLMBalanceError)
-        propagates likewise: the thread stays unprocessed and the NEWSLETTER
+        transient-outage guarantee. A provider that is out of funds or refuses
+        the API key (LLMAccountError) propagates likewise: the thread stays unprocessed and the NEWSLETTER
         function halts (on the third consecutive fault) until its re-probe
         finds the provider answering again (D22) — email triage keeps running
         on its own tiers (decision D5's scope rule, D19).
@@ -628,7 +628,7 @@ class NewsletterClassifier:
                     result.tier = compute_tier(scores)
             except _PIPELINE_WIDE_ERRORS:
                 # transient outage, a content-less response (issue #30), or an
-                # out-of-funds provider: all affect every story, so propagate
+                # out-of-funds or key-refusing provider: all affect every story, so propagate
                 # (to the cycle attribution, or to the newsletter function's
                 # halt) rather than commit a permanently mis-graded (empty)
                 # newsletter.

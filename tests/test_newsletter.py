@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import newsletter
-from llm_client import LLMBalanceError, LLMContentError, LLMUnavailableError
+from llm_client import LLMAuthError, LLMBalanceError, LLMContentError, LLMUnavailableError
 from newsletter import (
     NewsletterClassifier,
     NewsletterTier,
@@ -649,6 +649,21 @@ class TestClassifyNewsletterTransientOutage:
             LLMBalanceError("provider out of funds"),                      # classify_themes
         ]
         with pytest.raises(LLMBalanceError):
+            await nl_classifier.classify_newsletter("body")
+
+    @pytest.mark.parametrize("answered", [1, 2])
+    async def test_a_refused_key_mid_grading_propagates(
+        self, nl_classifier, mock_cloud_llm, answered
+    ):
+        """A key revoked between two calls of one grading (issue #94) must stop the
+        grading: swallowed per story, it would commit a newsletter graded on the
+        stories that happened to come first."""
+        replies = [
+            ("STORY: Content\n\nSTORY: Sibling content", ""),
+            ("SIMPLE: OK\nCONCRETE: OK\nPERSONAL: OK\nDYNAMIC: OK", ""),
+        ]
+        mock_cloud_llm.complete.side_effect = replies[:answered] + [LLMAuthError("refused")] * 4
+        with pytest.raises(LLMAuthError):
             await nl_classifier.classify_newsletter("body")
 
     async def test_non_transient_quality_error_stays_isolated(self, nl_classifier, mock_cloud_llm):

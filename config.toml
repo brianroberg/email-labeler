@@ -42,8 +42,9 @@ write_parallel = 4
 # daemon starts shouting about it (that thread is retried forever, never
 # abandoned). Override: MAX_FAILURES.
 max_failures = 5
-# How many CONSECUTIVE out-of-funds responses (LLMBalanceError: HTTP 402, or a
-# 400/403 with a balance signature) a function absorbs before its halt trips
+# How many CONSECUTIVE responses that refuse the account (LLMBalanceError: HTTP
+# 402, or a 400/403 with a balance signature; LLMAuthError: a 401, or a 403 that
+# says the API key was refused, decision D24) a function absorbs before its halt trips
 # (decision D22, issue #73). One was too few: on 2026-08-25 the provider answered
 # a single false 403 while the account had funds, and the resulting halt cost
 # fourteen days. Three consecutive faults with no success in between is the
@@ -57,7 +58,7 @@ balance_halt_strikes = 3
 # How often a HALTED function re-probes its LLM provider (one chat completion
 # with the client's own request shape and a fixed prompt, no email content) and
 # resumes on its own if the provider answers (decision D22, issue #73). A halt
-# trips after balance_halt_strikes consecutive out-of-funds responses (above);
+# trips after balance_halt_strikes consecutive such responses (above);
 # on 2026-08-25 a single provider-side false 403 halted the daemon for fourteen
 # days because a restart was the only reset. Hourly is the balance: cheap enough
 # to run indefinitely against an account that really is empty (24 small requests
@@ -65,6 +66,22 @@ balance_halt_strikes = 3
 # someone notices". Must be an integer >= 1 (the daemon refuses to start
 # otherwise). Override: HALT_PROBE_INTERVAL_SECONDS.
 halt_probe_interval_seconds = 3600
+# How long a shared cause may hold mail back before the daemon says so in a push,
+# whatever the error is (decision D24, issue #94). Counted per step that mail has
+# to get through (the cloud model, the label write, ...), over cycles in which
+# that step failed. Three hours is longer than a provider's usual bad hour, so an
+# outage that mends itself stays quiet, and short enough that a fault in the
+# morning is known the same working day. A local model that cannot be reached
+# does not count: the laptop it runs on sleeps every night. Must be an integer
+# >= 1 (the daemon refuses to start otherwise).
+held_backlog_push_seconds = 10800
+# What has been announced, and since when mail has been held, so that a container
+# restarting in a loop does not push each time and a restart in the middle of a
+# long fault does not start the count again. In /tmp on purpose: that survives a
+# restart of the container and is gone once the container is recreated, which is
+# how a new key arrives, and a new key that is refused too is news. Leave it out
+# to keep this in memory only.
+notify_state_file = "/tmp/email-labeler-notify-state.json"
 healthcheck_file = "/tmp/healthcheck"
 
 [labels]

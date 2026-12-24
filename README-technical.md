@@ -11,7 +11,8 @@ email-labeler/
 ├── labeler.py          Gmail label verification and application
 ├── newsletter.py       Newsletter story extraction, quality scoring, and theme classification
 ├── llm_client.py       LLM abstraction for cloud and local endpoints
-├── notify.py           ntfy push on daemon halt/resume (decision D22)
+├── notify.py           ntfy push on halt/resume and on held mail (decisions D22, D24)
+├── backlog.py          How long a shared cause has held mail back, per step (decision D24)
 ├── proxy_client.py     Gmail API proxy client (forked from email-agent, Feb 2026;
 │                       independently maintained here — no sync obligation, decision D9)
 ├── gmail_utils.py      Email header and body parsing (forked from email-agent, Feb 2026;
@@ -82,9 +83,9 @@ email-labeler/
 | `WRITE_PARALLEL` | No | `4` (from `config.toml`) | Max concurrent label-application writes (`modify_message`), overriding `write_parallel` in `config.toml`. Bounds the proxy-write burst when `max_emails_per_cycle` is large. Sized separately from reads because writes may block on human approval (`WRITE_TIMEOUT`, 300s). |
 | `GIT_SHA` | No | `unknown` | Git commit SHA of the running build, logged once at daemon startup (decision D11). Stamped by the image build (Dockerfile `ARG`/`ENV`); not an operator knob. |
 | `MAX_FAILURES` | No | `5` (from `config.toml`) | Strikes a thread takes before it is set aside under `agent/attempted`, overriding `max_failures` in `config.toml`. Only failures the cycle-level attribution blames on the thread count (decision D5 Rule 2). Also sets the masquerade escalation threshold. |
-| `BALANCE_HALT_STRIKES` | No | `3` (from `config.toml`) | Consecutive out-of-funds responses a function absorbs before its halt trips, overriding `balance_halt_strikes` in `config.toml` (decision D22). |
+| `BALANCE_HALT_STRIKES` | No | `3` (from `config.toml`) | Consecutive out-of-funds or refused-key responses a function absorbs before its halt trips, overriding `balance_halt_strikes` in `config.toml` (decision D22). |
 | `HALT_PROBE_INTERVAL_SECONDS` | No | `3600` (from `config.toml`) | How often a halted function re-probes its LLM provider and resumes if it answers, overriding `halt_probe_interval_seconds` in `config.toml` (decision D22). |
-| `NTFY_URL` | No | — | Full ntfy topic URL for halt/resume push notifications (decision D22). Unset (or `NTFY_TOKEN` unset): notifications are disabled, one WARNING at startup, otherwise no change in behaviour. |
+| `NTFY_URL` | No | — | Full ntfy topic URL for push notifications: halt and resume (decision D22), held mail (decision D24). Unset (or `NTFY_TOKEN` unset): notifications are disabled, one WARNING at startup, otherwise no change in behaviour. |
 | `NTFY_TOKEN` | No | — | Bearer token for `NTFY_URL`. Mint one for the labeler alone — do not reuse another service's. Secret — kept out of log lines. |
 
 Note: The cloud LLM **model name** is configured in `config.toml` under `[llm.cloud]`, not in `.env`. The local LLM **model name** is set via the `MLX_MODEL` environment variable (shared with email-agent) and referenced in `config.toml` as `{env.MLX_MODEL}`. This keeps secrets (keys, URLs) in `.env` while operational parameters (temperature, prompts) stay in version-controlled `config.toml`.
@@ -105,13 +106,16 @@ search; excludes the `agent/processed` and `agent/attempted` markers) ·
 semaphores; env overrides `LOCAL_PARALLEL` / `WRITE_PARALLEL`) ·
 `max_failures` (strikes before `agent/attempted`, and the masquerade
 escalation threshold; env override `MAX_FAILURES`) ·
-`balance_halt_strikes` (consecutive out-of-funds responses before a
+`balance_halt_strikes` (consecutive out-of-funds or refused-key responses before a
 function's halt trips, decision D22; env override `BALANCE_HALT_STRIKES`) ·
 `halt_probe_interval_seconds` (how often a halted function re-probes its
 provider and resumes if it answers, decision D22; env override
-`HALT_PROBE_INTERVAL_SECONDS`) · `healthcheck_file` (heartbeat path). The
-two halt settings must be integers >= 1; the daemon refuses to start
-otherwise.
+`HALT_PROBE_INTERVAL_SECONDS`) · `held_backlog_push_seconds` (how long a
+shared cause may hold mail before a push, decision D24) · `notify_state_file`
+(what was announced and counted, for a restart; absent: in memory) ·
+`healthcheck_file` (heartbeat path). The two halt settings and
+`held_backlog_push_seconds` must be integers >= 1; the daemon refuses to
+start otherwise.
 
 Threads found in a poll cycle are processed concurrently, bounded by the
 `cloud_parallel` and `local_parallel` semaphores. **`local_parallel` defaults to 1**:
@@ -454,8 +458,9 @@ line is emitted only over *candidate* (thread-attributable) failures, and the
 masquerade escalation requires exactly one affected thread while siblings
 succeed. An account-wide 429 fails every thread, so a sustained one is visible
 as the per-thread `LLM unavailable processing thread …` WARNING each cycle and
-a flat `Processed 0/N threads` summary — no ERROR. The triggering threads are
-left unprocessed.
+a flat `Processed 0/N threads` summary, and after `held_backlog_push_seconds`
+as the held-mail ERROR and push (below). The triggering threads are left
+unprocessed.
 
 **The halt heals itself (decision D22).** While a function is halted the
 daemon sends one probe — a chat completion with the client's own request
@@ -474,8 +479,8 @@ but is no longer required. While halted, the function's backlog is not
 retried on the poll cadence; the probe is what it sends.
 
 **Notification.** With `NTFY_URL` and `NTFY_TOKEN` both set (env table), the
-daemon pushes once when a function halts — naming the function, the provider
-tier and model, the HTTP status, the matched balance signature (the short
+daemon pushes once when a function halts — naming the function, the provider's
+host, tier and model, the HTTP status, the matched balance signature (the short
 phrase such as `NOT_ENOUGH_BALANCE`) and the time — and once when it resumes,
 with the downtime. A halt push that fails to send is re-attempted on the probe
 cadence until one lands; once it has, it is not repeated. With either variable
@@ -500,6 +505,51 @@ the daemon stops polling altogether — probes excepted — logging the
 every-function-stopped line at ERROR once per poll interval and keeping the
 healthcheck timestamp fresh (deliberately halted, not hung — the container
 stays healthy).
+
+### Refused key (healthy but halted)
+
+A provider that refuses the API key (a 401, or a 403 whose body says so —
+raised as `LLMAuthError`, decision D24) halts its function exactly as above:
+same count, same re-probe, one push. The push and the repeated ERROR line name
+the remedy instead of funds: put a new key in the container's environment and
+recreate the container. `docker compose restart` keeps the old environment. A
+403 for another reason (a model that is not enabled, a content refusal) does not
+halt; it is a failure like any other 4xx. Neither does a refusal from the local
+model's address (`MLX_URL`): its mail waits, and the held-mail push reports it once two threads wait.
+
+### Held mail (running but not sorting)
+
+A shared cause (decision D5) keeps the backlog and strikes nobody. When it has
+failed the same step of the pipeline for `held_backlog_push_seconds`
+(config.toml `[daemon]`), the daemon logs one ERROR and, with notifications
+configured, pushes once: which step, since how long, what kind of error, how
+many threads failed in the latest cycle. One more push follows when mail gets
+through that step again and no thread of the hold still fails there; it is sent
+once, not retried. A thread that stays stuck therefore keeps the hold open while it
+is tried, and a later outage of that step gets no push of its own while the hold
+is open. Filing the stuck thread during that outage does not end the hold; mail
+getting through does. Off the page, or stopped at an earlier step, the thread
+does not count, so the push can say "cleared" while it still waits.
+The steps are `ROUTES` in `backlog.py`: the poll (the label check at startup
+included), fetching threads, the cloud model (sender check and labeling of
+service mail), labeling personal mail, newsletter grading, the assessments file,
+writing labels. Each has its own clock, so a VIP thread (no cloud call) or a
+newsletter (its own provider) going through does not reset the cloud model's.
+
+What does not count: a cycle in which the step was not tried; a single thread
+failing beside answered ones (the masquerade ERROR covers it); a failure blamed
+on the thread (so mail that arrives one thread at a time into a 4xx is set aside
+under `agent/attempted` without a push); a write the operator rejected; a halted function, whose halt was
+pushed already; and a local model that is unreachable, times out or answers 429 or
+5xx. The last
+cannot be told from the laptop sleeping, so a model server that is down on an
+awake laptop pushes nothing.
+
+A held-mail push that does not land is tried again every `halt_probe_interval_seconds`.
+What was announced and counted, halts included, is in `notify_state_file`, so a
+container that restarts neither repeats a push nor starts counting again.
+Recreating the container removes the file (as long as the path is not on a
+mount; with /tmp on a tmpfs a restart removes it too), and whatever is still wrong is announced afresh.
 
 ## Release Identity
 
@@ -544,10 +594,12 @@ Conventions shared by every TUI:
 
 | Test file | Module | What's covered |
 |---|---|---|
-| `test_llm_client.py` | `llm_client.py` | Request format, auth headers, `<think>` tag stripping, separate reasoning-field capture (`reasoning`/`reasoning_content`), `finish_reason: length` handling, error handling, out-of-funds (`LLMBalanceError`) detection including the 429 exclusion asserted against balance-signature bodies (decision D19), availability checks |
+| `test_llm_client.py` | `llm_client.py` | Request format, auth headers, `<think>` tag stripping, separate reasoning-field capture (`reasoning`/`reasoning_content`), `finish_reason: length` handling, error handling, out-of-funds (`LLMBalanceError`) detection including the 429 exclusion asserted against balance-signature bodies (decision D19), refused-key (`LLMAuthError`) detection on 401 and on a 403 that says so, not on other 403s or echoed mail (decision D24), availability checks |
 | `test_classifier.py` | `classifier.py` | `parse_sender` formats, `parse_sender_type` edge cases and its SERVICE default, `parse_email_label` edge cases and its keyword-free raise, cloud/local routing, full pipeline |
 | `test_labeler.py` | `labeler.py` | Label verification (all present, partial, none), label ID mapping, inbox/archive actions, single API call per email, per-write semaphore bound on every write path (LabelManager-owned `write_sem`, slot released between messages — classification, markers, and newsletter writes; issue #33) |
-| `test_daemon.py` | `daemon.py` | Service email path, person email path, MLX-unavailable skip, error isolation, per-function out-of-funds halt (`FunctionHalts`: enabled-slot arithmetic, the `NEWSLETTER_ONLY` stand-down), config loading, assessment-sink preflight + write-before-label durability, classification result reuse across write-retry cycles (`ResultCache`, issue #29 — reuse, fingerprint invalidation, clear/prune, and the poll-loop session wiring), cycle-level failure attribution (correlation strikes, timeout candidates, marking from this cycle's strikes only, count cleared beside a landed marker, adjudicated singleton/zero-success edges, deferral-only threads excluded from the correlation denominator — decision D5 Rule 2), masquerade bookkeeping and escalation (`MasqueradeTracker`: success-clear, prune, single-suspect + success increment condition, throttle reset), halt deferrals that record no failure and commit nothing, the `MAX_FAILURES` knob, the consecutive-fault halt (`balance_halt_strikes`) with success reset at every answered call, startup validation of the halt settings, the concurrent short-timeout re-probe and self-resume incl. query un-narrowing (`reprobe_halts`, `HALT_PROBE_INTERVAL_SECONDS`), halt/resume push wiring incl. re-attempt on the probe cadence — decision D22 |
+| `test_daemon.py` | `daemon.py` | Service email path, person email path, MLX-unavailable skip, error isolation, per-function halt on no funds or a refused key (`FunctionHalts`: enabled-slot arithmetic, the `NEWSLETTER_ONLY` stand-down), config loading, assessment-sink preflight + write-before-label durability, classification result reuse across write-retry cycles (`ResultCache`, issue #29 — reuse, fingerprint invalidation, clear/prune, and the poll-loop session wiring), cycle-level failure attribution (correlation strikes, timeout candidates, marking from this cycle's strikes only, count cleared beside a landed marker, adjudicated singleton/zero-success edges, deferral-only threads excluded from the correlation denominator — decision D5 Rule 2), masquerade bookkeeping and escalation (`MasqueradeTracker`: success-clear, prune, single-suspect + success increment condition, throttle reset), halt deferrals that record no failure and commit nothing, the `MAX_FAILURES` knob, the consecutive-fault halt (`balance_halt_strikes`) with success reset at every answered call, startup validation of the halt settings, the concurrent short-timeout re-probe and self-resume incl. query un-narrowing (`reprobe_halts`, `HALT_PROBE_INTERVAL_SECONDS`), halt/resume push wiring incl. re-attempt on the probe cadence — decision D22 |
+| `test_backlog.py` | `backlog.py` | Held-backlog clocks (decision D24): what runs, resets and clears a step's clock, announcing once, the state round trip and its validation, message wording |
+| `test_held_backlog.py` | `daemon.py`, `backlog.py` | The real poll loop over a simulated inbox (decision D24): the week of 2026-12-16 gives one push, a sleeping laptop none, each step announced and cleared, a proxy that is down at startup, restarts, delivery retry, nothing set aside, nothing private in a push |
 | `test_notify.py` | `notify.py` | `HaltNotifier` env parsing (both vars required, one WARNING when disabled, no values echoed), send swallows and logs failures (transport error, non-2xx, unexpected exception), disabled no-op, halt/resume message content (matched signature, not the provider body) |
 | `test_privacy.py` | `classifier.py`, `daemon.py` | Negative-form privacy tests (registry D2/D3): person-classified bodies reach only the local tier (classifier and daemon level), Stage 1 whole-call payload discipline, unparseable-Stage-1 SERVICE-default pin, VIP short-circuit, newsletter ownership bypass, no cloud fallback on local failure, metadata-shape allowlist |
 | `test_config_utils.py` | `config_utils.py` | Config loading, `{env.VAR}` substitution |

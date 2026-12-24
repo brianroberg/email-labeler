@@ -15,8 +15,8 @@ A symmetric `INBOX_ONLY` filter (email triage alone) would be legitimate — the
 asymmetry is an accident of history, not a decision (registry D1).
 Neither function depends on the other, and design values are scoped
 per-function. The failure model (D5) scopes faults per-function as well: a
-provider-balance halt stops the affected function and leaves the other running
-(registry D5/D19), and heals itself by re-probing the provider (registry D22).
+provider-account halt (no funds, or a refused key) stops the affected function
+and leaves the other running (registry D5/D19/D24), and heals itself by re-probing the provider (registry D22).
 
 Non-goals: this is a single-owner deployment, not a generic multi-user
 product; org-specific content (the Ends Statement themes, the newsletter
@@ -77,11 +77,12 @@ Others failing the same way → the thread is innocent (provider, proxy, disk,
 or our own config/code): no strikes for anyone, get loud, keep the backlog.
 
 **Scope — functions fail independently.** A fault that disables one function
-(e.g. its LLM provider's balance) stops that function loudly; the other
+(e.g. its LLM provider's balance or a refused key) stops that function loudly; the other
 function continues. A halt is not permanent: the halted function re-probes
 its provider on a slow schedule and resumes when it answers, and the operator
 is notified at halt and at resume when `NTFY_URL`/`NTFY_TOKEN` are configured
-(registry D22); otherwise the halt is logged only.
+(registry D22); otherwise the halt is logged only. A shared cause that is no
+halt but holds mail for hours is notified too (registry D24).
 
 The registry entry D5 lists the corollaries — all implemented (Wave 2), each
 naming its commit. The code obeys this model; a deviation from it is a bug,

@@ -35,7 +35,13 @@ from daemon import (
     summarize_cycle,
 )
 from labeler import LabelManager, _get_priority
-from llm_client import AvailabilityResult, LLMBalanceError, LLMClient, LLMUnavailableError
+from llm_client import (
+    AvailabilityResult,
+    LLMAuthError,
+    LLMBalanceError,
+    LLMClient,
+    LLMUnavailableError,
+)
 from newsletter import NewsletterTier, StoryResult
 from proxy_client import (
     ProxyAuthError,
@@ -1827,28 +1833,28 @@ class TestDaemonHalt:
         plain deferrals."""
         halt = DaemonHalt()
         exc = LLMBalanceError("out of funds", tier="cloud", status_code=403)
-        assert halt.record_balance_error(exc) is False
+        assert halt.record_account_error(exc) is False
         assert halt.tripped is False
-        assert halt.record_balance_error(exc) is False
+        assert halt.record_account_error(exc) is False
         assert halt.tripped is False
-        assert halt.record_balance_error(exc) is True
+        assert halt.record_account_error(exc) is True
         assert halt.tripped is True
         assert halt.reason == "out of funds"
         assert halt.fault is exc
         # A fourth fault on a tripped slot changes nothing (first tripper wins).
-        assert halt.record_balance_error(LLMBalanceError("later")) is False
+        assert halt.record_account_error(LLMBalanceError("later")) is False
         assert halt.reason == "out of funds"
 
     def test_a_success_resets_the_consecutive_count(self):
         halt = DaemonHalt()
         exc = LLMBalanceError("out of funds")
-        halt.record_balance_error(exc)
-        halt.record_balance_error(exc)
+        halt.record_account_error(exc)
+        halt.record_account_error(exc)
         halt.record_success()
-        halt.record_balance_error(exc)
-        halt.record_balance_error(exc)
+        halt.record_account_error(exc)
+        halt.record_account_error(exc)
         assert halt.tripped is False
-        halt.record_balance_error(exc)
+        halt.record_account_error(exc)
         assert halt.tripped is True
 
     def test_a_success_does_not_clear_a_tripped_slot(self):
@@ -1864,7 +1870,7 @@ class TestDaemonHalt:
         client = MagicMock()
         exc = LLMBalanceError("out of funds")
         for _ in range(3):
-            halt.record_balance_error(exc, probe_client=client)
+            halt.record_account_error(exc, probe_client=client)
         assert halt.probe_client is client
 
     def test_probe_client_prefers_the_cloud_tier_seen_in_the_streak(self):
@@ -1876,9 +1882,9 @@ class TestDaemonHalt:
         provider to re-probe."""
         halt = DaemonHalt()
         cloud, local = MagicMock(name="cloud"), MagicMock(name="local")
-        halt.record_balance_error(LLMBalanceError("x", tier="cloud"), probe_client=cloud)
-        halt.record_balance_error(LLMBalanceError("x", tier="local"), probe_client=local)
-        halt.record_balance_error(LLMBalanceError("x", tier="local"), probe_client=local)
+        halt.record_account_error(LLMBalanceError("x", tier="cloud"), probe_client=cloud)
+        halt.record_account_error(LLMBalanceError("x", tier="local"), probe_client=local)
+        halt.record_account_error(LLMBalanceError("x", tier="local"), probe_client=local)
         assert halt.tripped is True
         assert halt.probe_client is cloud
 
@@ -1886,16 +1892,16 @@ class TestDaemonHalt:
         halt = DaemonHalt()
         local = MagicMock(name="local")
         for _ in range(3):
-            halt.record_balance_error(LLMBalanceError("x", tier="local"), probe_client=local)
+            halt.record_account_error(LLMBalanceError("x", tier="local"), probe_client=local)
         assert halt.probe_client is local
 
     def test_a_success_forgets_the_streaks_cloud_client(self):
         halt = DaemonHalt()
         cloud, local = MagicMock(name="cloud"), MagicMock(name="local")
-        halt.record_balance_error(LLMBalanceError("x", tier="cloud"), probe_client=cloud)
+        halt.record_account_error(LLMBalanceError("x", tier="cloud"), probe_client=cloud)
         halt.record_success()
         for _ in range(3):
-            halt.record_balance_error(LLMBalanceError("x", tier="local"), probe_client=local)
+            halt.record_account_error(LLMBalanceError("x", tier="local"), probe_client=local)
         assert halt.probe_client is local
 
     def test_trip_drops_the_faults_traceback(self):
@@ -1915,7 +1921,7 @@ class TestDaemonHalt:
             try:
                 raise_with_a_big_local()
             except LLMBalanceError as exc:
-                halt.record_balance_error(exc)
+                halt.record_account_error(exc)
         assert halt.tripped is True
         assert isinstance(halt.fault, LLMBalanceError)
         assert halt.fault.__traceback__ is None
@@ -1938,7 +1944,7 @@ class TestDaemonHalt:
         halt = DaemonHalt()
         exc = LLMBalanceError("out of funds")
         for _ in range(3):
-            halt.record_balance_error(exc, probe_client=MagicMock(), now=5.0)
+            halt.record_account_error(exc, probe_client=MagicMock(), now=5.0)
         halt.notified = True
         halt.clear()
         fresh = DaemonHalt()
@@ -2301,6 +2307,7 @@ async def run_poll_cycles(
     elif newsletter_output_file is not None:
         config["newsletter"]["output_file"] = str(newsletter_output_file)
     config["daemon"]["healthcheck_file"] = str(tmp_path / "healthcheck")
+    config["daemon"]["notify_state_file"] = str(tmp_path / "notify-state.json")
     if daemon_overrides:
         config["daemon"].update(daemon_overrides)
     monkeypatch.setattr(daemon, "load_config", lambda: config)
@@ -2587,7 +2594,7 @@ def _strike_email_with(client):
     fault per thread — three threads in one poll trip the shipped count."""
 
     async def process(*args, **kwargs):
-        kwargs["halts"].email.record_balance_error(
+        kwargs["halts"].email.record_account_error(
             LLMBalanceError("out of funds", tier="cloud", status_code=403),
             probe_client=client,
         )
@@ -2918,9 +2925,10 @@ class TestHaltNotificationWiring:
             process_mock=_strike_email_with(client),
             cycles=3,
             # Trip at t=1020 (poll head 1010 + the trip's own monotonic() call);
-            # first push attempt at the next head (1030, fails); at 1040 the
-            # probe is due (20 s >= 15) and answers — the retry belongs there.
-            daemon_overrides={"halt_probe_interval_seconds": 15}, clock_step=10.0,
+            # the end of that cycle reads 1030; first push attempt at the next
+            # head (1040, fails); at 1050 the probe is due (30 s >= 25) and
+            # answers — the retry belongs there.
+            daemon_overrides={"halt_probe_interval_seconds": 25}, clock_step=10.0,
         )
         titles = [c.args[0] for c in fake.send.await_args_list]
         assert titles == [
@@ -2958,10 +2966,10 @@ class TestHaltNotificationWiring:
             ]}],
             process_mock=_strike_email_with(client),
             cycles=6,
-            daemon_overrides={"halt_probe_interval_seconds": 15}, clock_step=10.0,
+            daemon_overrides={"halt_probe_interval_seconds": 25}, clock_step=10.0,
         )
-        # Heads at 1030 (first attempt), 1040 (probe due: retry, then probe),
-        # 1050 (nothing), 1060 (retry, then probe), 1070 (nothing).
+        # Heads at 1040 (first attempt), 1050 (probe due: retry, then probe),
+        # 1060 and 1070 (nothing), 1080 (retry, then probe).
         assert events == ["send", "send", "probe", "send", "probe"]
         assert fake.send.await_count == 3
 
@@ -2975,6 +2983,131 @@ class TestHaltNotificationWiring:
         assert proxy.list_messages.call_count == 1
         warnings = [r for r in caplog.records if "halt notifications disabled" in r.getMessage()]
         assert len(warnings) == 1
+
+
+class TestRefusedKeyHalt:
+    """A refused API key halts the function whose provider refused it, through
+    the same slot, count, probe and push as an empty balance (D24, issue #94)."""
+
+    @staticmethod
+    def _refused(tier="cloud"):
+        return LLMAuthError(
+            'refused {"reason":"FAILED_TO_AUTH"}', tier=tier, model="test-model",
+            host="api.cloud.example.com", status_code=401,
+        )
+
+    async def _email_cycle(self, halts, tracker, mock_proxy, mock_classifier,
+                           mock_label_manager, cloud_sem, local_sem, threads):
+        return await drive_attribution_cycle(
+            [(t, [t]) for t in threads], mock_proxy, mock_classifier, mock_label_manager,
+            cloud_sem, local_sem, tracker, halts=halts,
+        )
+
+    def test_only_the_same_fault_was_announced_before_a_restart(self):
+        """An empty balance found after a restart is news even when a refused key
+        was announced before it; so is the same fault once the halt has ended."""
+        balance = LLMBalanceError(
+            "empty", tier="cloud", model="m", status_code=402, detail="", signature="x",
+        )
+        halt = daemon.DaemonHalt()
+        halt.announced_before = "LLMAuthError/cloud"
+        halt.trip("x", fault=balance)
+        assert halt.notified is False
+
+        halt = daemon.DaemonHalt()
+        halt.announced_before = "LLMAuthError/cloud"
+        halt.trip("x", fault=self._refused())
+        assert halt.notified is True
+        halt.clear()
+        halt.trip("x", fault=self._refused())
+        assert halt.notified is False
+
+    async def test_the_shipped_count_of_refusals_halts_email_triage_only(
+        self, mock_proxy, mock_classifier, mock_label_manager, cloud_sem, local_sem,
+        mock_thread_response,
+    ):
+        mock_proxy.get_thread.return_value = mock_thread_response
+        mock_classifier.classify_sender.side_effect = self._refused()
+        halts = daemon.FunctionHalts(newsletter_enabled=True)
+        tracker = FailureTracker(max_failures=1)
+        args = (mock_proxy, mock_classifier, mock_label_manager, cloud_sem, local_sem)
+
+        await self._email_cycle(halts, tracker, *args, ["t1", "t2"])
+        assert halts.email.tripped is False
+        await self._email_cycle(halts, tracker, *args, ["t1"])
+
+        assert halts.email.tripped is True
+        assert halts.newsletter.tripped is False
+        assert halts.email.probe_client is mock_classifier.cloud_llm
+        # The mail is exactly where it was: no label, no marker, no strike — even
+        # with a give-up threshold of one and a cycle of one thread, the shape in
+        # which a request-specific failure would have been struck out.
+        mock_label_manager.apply_classification.assert_not_awaited()
+        mock_label_manager.mark_processed.assert_not_awaited()
+        mock_label_manager.mark_attempted.assert_not_awaited()
+        assert tracker._counts == {}
+
+    async def test_a_newsletter_refusal_leaves_email_triage_running(
+        self, mock_proxy, mock_classifier, mock_label_manager,
+        mock_newsletter_classifier, cloud_sem, local_sem,
+        mock_thread_response, newsletter_thread_response, tmp_path,
+    ):
+        threads = {"thread_nl": newsletter_thread_response, "thread_001": mock_thread_response}
+        mock_proxy.get_thread.side_effect = lambda thread_id: threads[thread_id]
+        mock_newsletter_classifier.classify_newsletter.side_effect = self._refused()
+        halts = daemon.FunctionHalts(newsletter_enabled=True)
+        results = [
+            await process_single_thread(
+                tid, [tid], mock_proxy, mock_classifier, mock_label_manager,
+                cloud_sem, local_sem, max_thread_chars=50000,
+                newsletter_classifier=mock_newsletter_classifier,
+                newsletter_recipient="newsletters@dm.org",
+                newsletter_output_file=str(tmp_path / "a.jsonl"), halts=halts,
+            )
+            for tid in ("thread_nl", "thread_001") * 3
+        ]
+        assert results == [False, True] * 3
+        assert halts.newsletter.tripped is True
+        assert halts.email.tripped is False
+        assert halts.newsletter.probe_client is mock_newsletter_classifier.cloud_llm
+        mock_label_manager.apply_newsletter_classification.assert_not_awaited()
+
+    async def test_the_halt_line_says_replace_the_key_not_add_funds(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        exc = self._refused()
+
+        async def process(*args, **kwargs):
+            kwargs["halts"].email.trip(str(exc), fault=exc)
+            return False
+
+        with caplog.at_level(logging.ERROR, logger="email-labeler"):
+            await run_poll_cycles(
+                monkeypatch, tmp_path, [{"messages": [{"id": "m1", "threadId": "t1"}]}],
+                process_mock=process, cycles=2,
+            )
+        halted = [r.getMessage() for r in caplog.records if "resumes on its own" in r.getMessage()]
+        assert len(halted) == 1
+        assert "replace the API key" in halted[0]
+        assert "add funds" not in halted[0].lower()
+
+    async def test_partial_halt_line_gives_the_advice_too(self, monkeypatch, tmp_path, caplog):
+        exc = self._refused()
+
+        async def process(*args, **kwargs):
+            kwargs["halts"].email.trip(str(exc), fault=exc)
+            return False
+
+        with caplog.at_level(logging.ERROR, logger="email-labeler"):
+            await run_poll_cycles(
+                monkeypatch, tmp_path,
+                [{"messages": [{"id": "m1", "threadId": "t1"}]}, {"messages": []}],
+                process_mock=process, keep_newsletter=True,
+                newsletter_output_file=tmp_path / "a.jsonl",
+            )
+        halted = [r.getMessage() for r in caplog.records if "Function halted" in r.getMessage()]
+        assert len(halted) == 1
+        assert "replace the API key" in halted[0]
 
 
 class TestPerFunctionHalt:
