@@ -682,6 +682,8 @@ class NewsletterClassifier:
                     result.scores = scores
                     result.average_score = sum(scores.values()) / len(scores)
                     result.tier = compute_tier(scores)
+                else:
+                    log.warning("No readable quality grades, story left without scores: %s", text[:60])
             except _PIPELINE_WIDE_ERRORS:
                 # transient outage, a content-less response (issue #30), or an
                 # out-of-funds or key-refusing provider: all affect every story, so propagate

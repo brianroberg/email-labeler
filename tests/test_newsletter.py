@@ -575,6 +575,20 @@ class TestContradictingAnswerLines:
         assert "simple GOOD, OK" in message and "dynamic OK, POOR" in message
         assert "Story text" in message and "x" * 60 not in message
 
+    async def test_a_story_whose_quality_reply_is_unreadable_is_logged(
+        self, nl_classifier, mock_cloud_llm, caplog
+    ):
+        """It can lower the newsletter's tier, which comes from its best story."""
+        mock_cloud_llm.complete.side_effect = [
+            ("STORY: Alpha went first\n\nSTORY: Bravo came next", ""),
+            ("SIMPLE: GOOD, CONCRETE: GOOD, PERSONAL: GOOD, DYNAMIC: GOOD", ""), (THEME_ANSWER, ""),
+            (ANSWER, ""), (THEME_ANSWER, ""),
+        ]
+        results = await nl_classifier.classify_newsletter("body")
+        assert [r.scores for r in results] == [None, ANSWER_SCORES]
+        [message] = self._warnings(caplog)
+        assert "without scores" in message and "Alpha went first" in message
+
     async def test_theme_reply_is_logged_once(self, nl_classifier, mock_cloud_llm, caplog):
         mock_cloud_llm.complete.return_value = ("CHURCH: EMPHASIZED\n" + THEME_ANSWER, "")
         themes, _cot = await nl_classifier.classify_themes("Story text")
