@@ -56,12 +56,11 @@ _THEME_GRADE_TOKENS = {"ABSENT": "absent", "PRESENT": "present", "EMPHASIZED": "
 
 # An answer line of a grading reply: it BEGINS with the name, after an optional
 # list marker and markdown emphasis, so a grade mentioned inside a sentence is not
-# read as the grade given (issue #91). Any symbol may be the marker except those
-# that open a quotation, a bracket or a struck-out text, or trail off: such a line
-# mentions a grade. Both grade parsers and the eval anomaly
-# detectors use it, so their format knowledge cannot drift (Finding 2). The last
-# group captures ANY word, so a misspelled grade is still recognized as a line yet
-# rejected as a grade.
+# read as the grade given (issue #91). Any symbol may be the marker except the
+# quotation marks, brackets and dots listed here and ~: such a line mentions a grade.
+# Both grade parsers and the eval anomaly detectors use it, so their format knowledge
+# cannot drift (Finding 2). The last group captures ANY word, so a misspelled grade
+# is still recognized as a line yet rejected as a grade.
 _MARKER = r"""(?:_|[^\w"'“”„‘’«»(\[{<~.…])"""
 _ANSWER_LINE_RE = re.compile(
     rf"{_MARKER}*(?:(?:\(?\d+[.)]|\d+\ufe0f?\u20e3|\[[xX]\]){_MARKER}*)?"

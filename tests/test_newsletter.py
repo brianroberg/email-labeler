@@ -369,7 +369,7 @@ class TestGradesComeFromAnswerLines:
     @pytest.mark.parametrize("remark", [
         '"SIMPLE: GOOD" would overstate it.', "“SIMPLE: GOOD” would overstate it.",
         "(SIMPLE: GOOD crossed my mind.)", "...SIMPLE: GOOD", "…SIMPLE: GOOD",
-        "~~SIMPLE: GOOD~~", "[SIMPLE: GOOD]",
+        "~~SIMPLE: GOOD~~", "[SIMPLE: GOOD]", *(f"{mark}SIMPLE: GOOD" for mark in "'”„‘’«»{<"),
     ])
     def test_a_quoted_or_bracketed_mention_is_not_an_answer_line(self, remark):
         assert parse_quality_scores(ANSWER + "\n" + remark) == ANSWER_SCORES
@@ -383,6 +383,8 @@ class TestGradesComeFromAnswerLines:
             f"Torn on SIMPLE: GOOD, so the lower one.{tag}" + ANSWER
         ) == ANSWER_SCORES
         assert parse_themes(f"CHURCH: EMPHASIZED?{tag}" + THEME_ANSWER) == THEME_ANSWER_GRADES
+        # What stands before the tag is reasoning.
+        assert parse_quality_scores(ANSWER + tag) is None
 
     def test_of_a_list_of_check_boxes_the_ticked_one_is_the_answer(self):
         boxes = "- [ ] SIMPLE: POOR\n- [x] SIMPLE: OK\n- [ ] SIMPLE: GOOD\n"
@@ -602,7 +604,7 @@ class TestContradictingAnswerLines:
     ):
         """It can lower the newsletter's tier, which comes from its best story."""
         mock_cloud_llm.complete.side_effect = [
-            ("STORY: Alpha went first\n\nSTORY: Bravo came next", ""),
+            ("STORY: Alpha went first " + "x" * 80 + "\n\nSTORY: Bravo came next", ""),
             ("SIMPLE: GOOD, CONCRETE: GOOD, PERSONAL: GOOD, DYNAMIC: GOOD", ""), (THEME_ANSWER, ""),
             (ANSWER, ""), (THEME_ANSWER, ""),
         ]
@@ -610,13 +612,14 @@ class TestContradictingAnswerLines:
         assert [r.scores for r in results] == [None, ANSWER_SCORES]
         [message] = self._warnings(caplog)
         assert "without scores" in message and "Alpha went first" in message
+        assert "x" * 60 not in message
 
     async def test_theme_reply_is_logged_once(self, nl_classifier, mock_cloud_llm, caplog):
         mock_cloud_llm.complete.return_value = ("CHURCH: EMPHASIZED\n" + THEME_ANSWER, "")
         themes, _cot = await nl_classifier.classify_themes("Story text")
         assert themes == THEME_ANSWER_GRADES
         [message] = self._warnings(caplog)
-        assert "church EMPHASIZED, ABSENT" in message
+        assert "theme answer lines, the last one counts (church EMPHASIZED, ABSENT)" in message
 
     async def test_the_same_answer_twice_is_no_contradiction(
         self, nl_classifier, mock_cloud_llm, caplog
