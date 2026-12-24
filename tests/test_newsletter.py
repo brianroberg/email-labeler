@@ -575,6 +575,15 @@ class TestContradictingAnswerLines:
         assert "simple GOOD, OK" in message and "dynamic OK, POOR" in message
         assert "Story text" in message and "x" * 60 not in message
 
+    async def test_the_log_does_not_say_a_grade_counted_when_none_did(
+        self, nl_classifier, mock_cloud_llm, caplog
+    ):
+        mock_cloud_llm.complete.return_value = ("SIMPLE: GOOD\nSIMPLE: OK\nCONCRETE: OK", "")
+        scores, _cot = await nl_classifier.assess_quality("Story text")
+        assert scores is None
+        [message] = self._warnings(caplog)
+        assert "simple GOOD, OK" in message and "counts" not in message
+
     async def test_a_story_whose_quality_reply_is_unreadable_is_logged(
         self, nl_classifier, mock_cloud_llm, caplog
     ):

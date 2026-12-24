@@ -530,7 +530,7 @@ def summarize_rows(rows: list) -> dict:
       skipped (hyphenated/spaced name, misspelled grade) in an otherwise-parsed
       response — a parser gap that would otherwise read as a model miss (Finding 3)
     - quality_contradictions / theme_contradictions: replies that give one name
-      two answer lines with different grades; the parser used the last (issue #91)
+      two answer lines with different grades; the parser takes the last (issue #91)
     """
     counts = {
         "rows": len(rows),

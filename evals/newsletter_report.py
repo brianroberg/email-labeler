@@ -539,7 +539,8 @@ def theme_parse_anomalies(results: list[StoryPrediction]) -> list[dict]:
 
 def contradicting_replies(results: list[StoryPrediction]) -> dict[str, list[str]]:
     """Story ids whose reply gives one name two answer lines with different grades,
-    per kind of reply. The parser used the last one (issue #91)."""
+    per kind of reply. The parser takes the last one (issue #91); in a file written
+    before that change the stored prediction may come from another line."""
     rows = [r for r in results if r.error is None]
     return {
         "quality": [r.story_id for r in rows if contradicting_quality_grades(r.scores_raw or "")],

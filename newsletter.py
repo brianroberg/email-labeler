@@ -242,13 +242,16 @@ def _contradictions(answers: list[tuple[str, str]]) -> dict[str, list[str]]:
     return {name: grades for name, grades in by_name.items() if len(set(grades)) > 1}
 
 
-def _warn_of_contradictions(kind: str, contradictions: dict[str, list[str]], text: str) -> None:
+def _warn_of_contradictions(
+    kind: str, contradictions: dict[str, list[str]], text: str, *, graded: bool = True
+) -> None:
     """Make a reply that contradicts itself visible. Using the last line is a
     placeholder until one has been seen and ruled on (issue #91)."""
     if contradictions:
         log.warning(
-            "Contradicting %s answer lines, the last one counts (%s) for story: %s",
+            "Contradicting %s answer lines%s (%s) for story: %s",
             kind,
+            ", the last one counts" if graded else "",
             "; ".join(f"{name} {', '.join(grades)}" for name, grades in contradictions.items()),
             text[:60],
         )
@@ -619,7 +622,9 @@ class NewsletterClassifier:
             include_thinking=True,
         )
         scores = parse_quality_scores(raw)
-        _warn_of_contradictions("quality", contradicting_quality_grades(raw), text)
+        _warn_of_contradictions(
+            "quality", contradicting_quality_grades(raw), text, graded=scores is not None
+        )
         return scores, cot
 
     async def classify_themes(self, text: str) -> tuple[dict[str, str], str]:
