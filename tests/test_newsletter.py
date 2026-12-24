@@ -385,6 +385,11 @@ class TestGradesComeFromAnswerLines:
     def test_what_follows_an_opening_tag_is_reasoning(self):
         assert parse_quality_scores("<think>SIMPLE: GOOD\n" + ANSWER.partition("\n")[2]) is None
 
+    def test_theme_names_and_grades_are_read_in_any_case(self):
+        assert parse_themes("church: emphasized\nDisciple_Making: Present") == {
+            "church": "emphasized", "disciple_making": "present",
+        }
+
     def test_a_line_without_a_readable_grade_does_not_undo_the_answer(self):
         assert parse_quality_scores(
             ANSWER + "\nSIMPLE: the lower grade, because of the tangent."
@@ -567,13 +572,13 @@ class TestContradictingAnswerLines:
 
     async def test_quality_reply_is_logged_once(self, nl_classifier, mock_cloud_llm, caplog):
         mock_cloud_llm.complete.return_value = (
-            "SIMPLE: GOOD\nDYNAMIC: OK\nOn reflection:\n" + ANSWER, "",
+            "SIMPLE: OK\nSIMPLE: GOOD\nDYNAMIC: OK\nOn reflection:\n" + ANSWER, "",
         )
-        scores, _cot = await nl_classifier.assess_quality("Story text " + "x" * 80)
+        scores, _cot = await nl_classifier.assess_quality("Alpha went first " + "x" * 80)
         assert scores == ANSWER_SCORES
         [message] = self._warnings(caplog)
-        assert "simple GOOD, OK" in message and "dynamic OK, POOR" in message
-        assert "Story text" in message and "x" * 60 not in message
+        assert "simple OK, GOOD, OK" in message and "dynamic OK, POOR" in message
+        assert "for story: Alpha went first" in message and "x" * 60 not in message
 
     async def test_the_log_does_not_say_a_grade_counted_when_none_did(
         self, nl_classifier, mock_cloud_llm, caplog
