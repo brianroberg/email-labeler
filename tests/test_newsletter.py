@@ -352,6 +352,9 @@ class TestGradesComeFromAnswerLines:
         "{0}: {1}", "- {0}: {1}", "* {0}: {1}", "1. {0}: {1}", "2) {0}: {1}", "> {0}: {1}",
         "**{0}: {1}**", "**{0}**: {1}", "**{0}:** {1}", "{0}: **{1}**", "- **{0}:** {1}",
         "1. **{0}**: {1} - because", "### {0}: {1}", "`{0}: {1}`", "__{0}__: {1}",
+        "`{0}`: {1}", "{0}: `{1}`", "+ {0}: {1}", "12. {0}: {1}",
+        "• {0}: {1}", "– {0}: {1}", "— {0}: {1}", "· {0}: {1}", "● {0}: {1}", "→ {0}: {1}",
+        "✅ {0}: {1}", "(1) {0}: {1}", "| {0}: {1} |", "\ufeff{0}: {1}", "\u200b{0}: {1}",
     ])
     def test_an_answer_line_may_carry_a_list_marker_or_emphasis(self, shape):
         quality = [("SIMPLE", "OK"), ("CONCRETE", "OK"), ("PERSONAL", "GOOD"), ("DYNAMIC", "POOR")]
@@ -360,6 +363,14 @@ class TestGradesComeFromAnswerLines:
         themes = [("VOCATION_FAMILY", "EMPHASIZED"), ("CHURCH", "ABSENT")]
         reply = "\n".join(shape.format(*pair) for pair in themes)
         assert parse_themes(reply) == {"vocation_family": "emphasized"}
+
+    @pytest.mark.parametrize("remark", [
+        '"SIMPLE: GOOD" would overstate it.', "“SIMPLE: GOOD” would overstate it.",
+        "(SIMPLE: GOOD crossed my mind.)", "...SIMPLE: GOOD", "…SIMPLE: GOOD",
+        "~~SIMPLE: GOOD~~", "[SIMPLE: GOOD]",
+    ])
+    def test_a_quoted_or_bracketed_mention_is_not_an_answer_line(self, remark):
+        assert parse_quality_scores(ANSWER + "\n" + remark) == ANSWER_SCORES
 
     def test_an_answer_that_follows_a_stray_closing_tag_counts(self):
         """A chat template that opens the reasoning itself leaves only the closing tag."""
