@@ -642,6 +642,13 @@ def _format_theme_table(themes: dict) -> str:
     return "\n".join(lines)
 
 
+def _print_contradicting(metrics: dict, kind: str) -> None:
+    ids = metrics.get("contradicting_replies", {}).get(kind)
+    if ids:
+        print(f"  Contradicting {kind} answer lines: {plural(len(ids), 'story', 'stories')} "
+              f"({', '.join(ids)})")
+
+
 def print_report(
     meta: NewsletterRunMeta,
     metrics: dict,
@@ -692,6 +699,7 @@ def print_report(
         print(_format_dim_table(
             metrics["dimension_mae"], metrics["dimension_exact"],
         ))
+        _print_contradicting(metrics, "quality")
 
         themes = metrics["themes"]
         print("\n--- Themes (Emphasized — what gets labeled) ---")
@@ -705,14 +713,7 @@ def print_report(
         if anomalies:
             print(f"  Parse anomalies: {plural(len(anomalies), 'story', 'stories')} "
                   f"(invalid/unparseable theme output; --verbose shows raw)")
-        contradicting = metrics.get("contradicting_replies", {})
-        if any(contradicting.values()):
-            detail = ", ".join(
-                plural(len(ids), f"{kind} reply", f"{kind} replies")
-                for kind, ids in contradicting.items() if ids
-            )
-            ids = ", ".join(dict.fromkeys(i for v in contradicting.values() for i in v))
-            print(f"  Contradicting answer lines: {detail} ({ids})")
+        _print_contradicting(metrics, "theme")
         print()
         print(_format_theme_table(themes))
 

@@ -502,8 +502,8 @@ Single-run report output: the header shows `Golden set:`; the tier section
 pluralizes correctly and lists `Failed stories (quality parse/network): <ids>`;
 the themes section shows a `Parse anomalies: N` line when theme responses
 contained invalid tokens, near-miss lines the parser skipped, or unparseable
-output, and a `Contradicting answer lines:` line with the numbers and story ids of
-quality and theme replies that contradict themselves; the extraction section shows
+output; the quality and the themes section each show a `Contradicting ... answer
+lines:` line with the stories whose reply contradicts itself; the extraction section shows
 `(<N> newsletters, <M> errors, match threshold <t>)` and renders even when every
 extraction call errored (count 0), listing the failed newsletters — extraction
 metrics carry `errors`/`error_threads` alongside the scored counts. Bad
