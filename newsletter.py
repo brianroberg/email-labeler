@@ -70,7 +70,7 @@ _ANSWER_LINE_RE = re.compile(
 
 # What is left of a think block whose opening tag is not in the reply. The answer
 # may follow it on the same line.
-_THINK_CLOSE_RE = re.compile(r"</<?think>>?")
+_THINK_CLOSE_RE = re.compile(r"</<?think(?:ing)?\s*>>?", re.IGNORECASE)
 
 
 def _answer_line(line: str) -> tuple[str, str] | None:

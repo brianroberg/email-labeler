@@ -372,12 +372,18 @@ class TestGradesComeFromAnswerLines:
     def test_a_quoted_or_bracketed_mention_is_not_an_answer_line(self, remark):
         assert parse_quality_scores(ANSWER + "\n" + remark) == ANSWER_SCORES
 
-    def test_an_answer_that_follows_a_stray_closing_tag_counts(self):
+    @pytest.mark.parametrize("tag", [
+        "</think>", "</<think>>", "</thinking>", "</THINK>", "</think >",
+    ])
+    def test_an_answer_that_follows_a_stray_closing_tag_counts(self, tag):
         """A chat template that opens the reasoning itself leaves only the closing tag."""
         assert parse_quality_scores(
-            "Torn on SIMPLE: GOOD, so the lower one.</think>" + ANSWER
+            f"Torn on SIMPLE: GOOD, so the lower one.{tag}" + ANSWER
         ) == ANSWER_SCORES
-        assert parse_themes("CHURCH: EMPHASIZED?</think>" + THEME_ANSWER) == THEME_ANSWER_GRADES
+        assert parse_themes(f"CHURCH: EMPHASIZED?{tag}" + THEME_ANSWER) == THEME_ANSWER_GRADES
+
+    def test_what_follows_an_opening_tag_is_reasoning(self):
+        assert parse_quality_scores("<think>SIMPLE: GOOD\n" + ANSWER.partition("\n")[2]) is None
 
     def test_a_line_without_a_readable_grade_does_not_undo_the_answer(self):
         assert parse_quality_scores(
