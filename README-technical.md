@@ -525,8 +525,11 @@ failed the same step of the pipeline for `held_backlog_push_seconds`
 configured, pushes once: which step, since how long, what kind of error, how
 many threads failed in the latest cycle. One more push follows when mail gets
 through that step again and no thread of the hold still fails there; it is sent
-once, not retried. A thread that stays stuck therefore keeps the hold open, and a
-later outage of that step gets no push of its own until the thread moves.
+once, not retried. A thread that stays stuck therefore keeps the hold open while it
+is tried, and a later outage of that step gets no push of its own while the hold
+is open. Filing the stuck thread during that outage does not end the hold; mail
+getting through does. Off the page, or stopped at an earlier step, the thread
+does not count, so the push can say "cleared" while it still waits.
 The steps are `ROUTES` in `backlog.py`: the poll (the label check at startup
 included), fetching threads, the cloud model (sender check and labeling of
 service mail), labeling personal mail, newsletter grading, the assessments file,

@@ -514,9 +514,12 @@ Nothing told the operator for six days.
    check at startup, which waits for the api-proxy, counts as a failing poll. One thread
    failing alone beside answered ones stays the masquerade's business (D5), and a lone failing thread is
    not called shared until a second joins it, except where one failure holds everything (the poll, the
-   assessments file) or where mail is too rare to wait for a second (newsletter grading). A thread of an announced hold that stays stuck
-   while others get through keeps the hold open, on any step. That avoids a false all-clear; the cost is
-   that a later outage of the same step is not pushed separately until that thread moves. The clear is sent once and
+   assessments file) or where mail is too rare to wait for a second (newsletter grading). A thread of an announced hold that still
+   fails while others get through keeps the hold open, on any step; in a cycle that does not try it (it
+   is off the page, or stopped at an earlier step) it does not. That avoids most false all-clears. The
+   cost is that a later outage of the same step is not pushed separately while the hold is open, and the
+   hold ends only in a cycle where mail gets through that step and no thread of the hold fails there:
+   filing the stuck thread by hand during that outage does not end it. The clear is sent once and
    not retried; a halt of the function takes the hold's place, and its resume push the clear's.
    Not covered: failures D5 blames on the thread. When every request gets a 4xx or an unusable answer
    and mail arrives one thread at a time, D5's singleton edge strikes each thread and sets it aside
