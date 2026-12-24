@@ -231,5 +231,8 @@ peer trainer reading cold (§1 audience).
   last answer line for a name wins, ABSENT included.
   - **Not ruled on:** what to do with a reply that gives one name two answer lines with different
     grades. Taking the last is a placeholder. The daemon logs a warning and the eval counts such
-    replies, and Brian decides at the first real one, with the reply in hand (agreed 2026-11-05). The
-    alternative is to refuse the grade, which costs the story its scores.
+    replies, and Brian decides at the first real one (agreed 2026-11-05). The daemon's warning gives
+    the grades in order and the start of the story, not the reply; an eval results file keeps the reply.
+    The alternative is to refuse the grade, which costs the story its scores.
+  - `prompt_hash` does not change with it, so eval runs from before and after look comparable and are
+    not: re-run the earlier one first (`evals/README-technical.md`, "Newsletter shared cache").

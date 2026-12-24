@@ -555,6 +555,12 @@ verbatim, so prompt A/Bs are self-identifying and comparable. `--prompts` (and
 `--model`) are applied **before** `prompt_hash` is computed, so an override yields a
 distinct hash.
 
+A change to the reply parsers (`newsletter.py`) is not in `prompt_hash` or in the
+cache key. A results file stores the grades as parsed at the time of the run, while
+the report's anomaly and contradiction lines read the stored replies with today's
+parser. Before comparing runs from before and after such a change (the last one:
+issue #91, 2026-12-23), re-run the earlier configuration; cached replies are reused.
+
 ## LLM Response Cache
 
 The eval suite includes a disk-backed LLM response cache that avoids redundant LLM calls across repeated evaluation runs. This is especially useful during prompt A/B testing or model swaps — once a thread has been evaluated with a given configuration, re-running produces instant results from cache.
